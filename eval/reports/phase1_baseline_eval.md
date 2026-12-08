@@ -1,6 +1,6 @@
 # KRSIP Phase 1 Baseline Evaluation Report
 
-- **Generated:** `2026-12-08T07:46:02.588945+00:00`
+- **Generated:** `2026-12-08T08:52:24.475474+00:00`
 - **Dataset:** `synthetic_vidyasagar_setu_phase1` (`N = 120` synthetic passes)
 
 ## Summary Metrics

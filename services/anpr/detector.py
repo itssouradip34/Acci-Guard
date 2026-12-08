@@ -1,107 +1,98 @@
-"""Phase 1 ANPR wrapper using ResQ-Guard YOLOv8 weights and VehicleRecordsProvider.
+"""Phase 1 ANPR wrapper using ModelRegistry (YOLOv12/11/8) and two-engine OCR.
 
 Never fabricates plates when unreadable or below confidence threshold (FR-3).
 """
 
-import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-from services.common.config import ANPRThresholds, get_settings, load_pilot_site_config
+from services.common.config import ANPRThresholds, AppSettings, get_settings, load_pilot_site_config
+from services.common.model_registry import ModelRegistry
 from services.common.records_provider import MockVehicleRecordsProvider, VehicleRecordsProvider
 from services.common.schemas import ModuleSignal, VehicleProfile
 
+from .ocr import CombinedOCRResult, EasyOCRReader, PlateOCR, combine_plate_ocr_engines
 from .plate_validator import format_plate_display, normalize_plate_text, validate_indian_plate
 
 
 class YOLODetectorWrapper:
-    """Lazy wrapper around Ultralytics YOLOv8 models sourced from ResQ-Guard."""
+    """Wrapper delegating YOLO plate/vehicle detection to ModelRegistry."""
 
-    def __init__(self, plate_model_path: str, vehicle_model_path: str) -> None:
-        self.plate_model_path = Path(plate_model_path)
-        self.vehicle_model_path = Path(vehicle_model_path)
-        self._plate_model: Any = None
-        self._vehicle_model: Any = None
-        self._ocr_reader: Any = None
+    def __init__(
+        self,
+        plate_model_path: Optional[str] = None,
+        vehicle_model_path: Optional[str] = None,
+        *,
+        registry: Optional[ModelRegistry] = None,
+        thresholds: Optional[ANPRThresholds] = None,
+    ) -> None:
+        settings = get_settings()
+        if registry is not None:
+            self.registry = registry
+        else:
+            custom_settings = AppSettings(
+                detector_family=settings.detector_family,
+                device=settings.device,
+                plate_model_path=plate_model_path or settings.plate_model_path,
+                vehicle_model_path=vehicle_model_path or settings.vehicle_model_path,
+                smoke_model_path=settings.smoke_model_path,
+                wheel_thermal_model_path=settings.wheel_thermal_model_path,
+            )
+            self.registry = ModelRegistry(settings=custom_settings)
+        self.plate_model_path = Path(plate_model_path or self.registry.settings.plate_model_path)
+        self.vehicle_model_path = Path(vehicle_model_path or self.registry.settings.vehicle_model_path)
+        self.thresholds = thresholds or load_pilot_site_config().thresholds.anpr
+        self._fallback_ocr: Optional[EasyOCRReader] = None
 
     def weights_available(self) -> Dict[str, bool]:
         return {
-            "plate_model": self.plate_model_path.exists(),
-            "vehicle_model": self.vehicle_model_path.exists(),
+            "plate_model": self.registry.is_available("plate"),
+            "vehicle_model": self.registry.is_available("vehicle"),
         }
 
-    def _ensure_models_loaded(self) -> None:
-        cache_dir = Path(".cache/ultralytics").resolve()
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        os.environ.setdefault("YOLO_CONFIG_DIR", str(cache_dir))
-
-        if self._plate_model is None and self.plate_model_path.exists():
-            from ultralytics import YOLO
-
-            self._plate_model = YOLO(str(self.plate_model_path))
-        if self._vehicle_model is None and self.vehicle_model_path.exists():
-            from ultralytics import YOLO
-
-            self._vehicle_model = YOLO(str(self.vehicle_model_path))
-
     def detect_plate_regions(
-        self, frame: np.ndarray, conf_threshold: float = 0.25
+        self,
+        frame: np.ndarray,
+        conf_threshold: Optional[float] = None,
+        imgsz: Optional[int] = None,
     ) -> List[Tuple[List[float], float]]:
-        """Run YOLOv8 license plate localization on a BGR frame."""
-        if frame is None or frame.size == 0:
-            return []
-        self._ensure_models_loaded()
-        if self._plate_model is None:
-            return []
-        results = self._plate_model.predict(
-            frame, conf=conf_threshold, verbose=False, device="cpu"
-        )
-        boxes_out: List[Tuple[List[float], float]] = []
-        if results and results[0].boxes is not None:
-            for i in range(len(results[0].boxes)):
-                xyxy = [float(v) for v in results[0].boxes.xyxy[i].tolist()]
-                conf = float(results[0].boxes.conf[i].item())
-                boxes_out.append((xyxy, conf))
-        return boxes_out
+        """Run configured YOLO detector on a BGR frame using registry device & imgsz."""
+        conf = conf_threshold if conf_threshold is not None else self.thresholds.yolo_plate_conf
+        size = imgsz if imgsz is not None else self.thresholds.imgsz
+        detections = self.registry.predict_boxes("plate", frame, conf=conf, imgsz=size)
+        return [(bbox, box_conf) for bbox, box_conf, _cls_id in detections]
 
     def read_plate_text(self, plate_crop: np.ndarray) -> Tuple[Optional[str], float]:
-        """Run EasyOCR on a cropped plate image when enabled."""
+        """Single-engine convenience wrapper retained for backwards compatibility."""
         if plate_crop is None or plate_crop.size == 0:
             return None, 0.0
         try:
-            if self._ocr_reader is None:
-                import easyocr
-
-                self._ocr_reader = easyocr.Reader(["en"], gpu=False, verbose=False)
-            results = self._ocr_reader.readtext(plate_crop)
+            if self._fallback_ocr is None:
+                self._fallback_ocr = EasyOCRReader()
+            return self._fallback_ocr.read(plate_crop)
         except Exception:
             return None, 0.0
-        if not results:
-            return None, 0.0
-        best_text = "".join(item[1] for item in results)
-        avg_conf = float(sum(item[2] for item in results) / len(results))
-        return normalize_plate_text(best_text), round(avg_conf, 4)
 
 
 class ANPRService:
-    """Evaluates plate reads and authorised vehicle registry status."""
+    """Evaluates plate reads (dual-OCR) and authorised vehicle registry status."""
 
     def __init__(
         self,
         records_provider: Optional[VehicleRecordsProvider] = None,
         thresholds: Optional[ANPRThresholds] = None,
         yolo_wrapper: Optional[YOLODetectorWrapper] = None,
+        primary_ocr: Optional[PlateOCR] = None,
+        secondary_ocr: Optional[PlateOCR] = None,
     ) -> None:
-        settings = get_settings()
         site_cfg = load_pilot_site_config()
         self.records_provider = records_provider or MockVehicleRecordsProvider()
         self.thresholds = thresholds or site_cfg.thresholds.anpr
-        self.yolo_wrapper = yolo_wrapper or YOLODetectorWrapper(
-            plate_model_path=settings.plate_model_path,
-            vehicle_model_path=settings.vehicle_model_path,
-        )
+        self.yolo_wrapper = yolo_wrapper or YOLODetectorWrapper(thresholds=self.thresholds)
+        self.primary_ocr = primary_ocr
+        self.secondary_ocr = secondary_ocr
 
     def evaluate_plate_observation(
         self,
@@ -114,37 +105,54 @@ class ANPRService:
         observed_category: Optional[str] = None,
         evidence_uri: Optional[str] = None,
         reference_year: int = 2026,
+        ocr_disagreed: bool = False,
+        extra_metadata: Optional[Dict[str, object]] = None,
     ) -> Tuple[ModuleSignal, Optional[VehicleProfile]]:
         """Assess plate confidence + vehicle compliance records into a ModuleSignal."""
         norm = normalize_plate_text(plate_text or "")
         is_valid, format_reason = validate_indian_plate(norm)
+        base_meta: Dict[str, object] = dict(extra_metadata or {})
 
         if not norm or plate_confidence < self.thresholds.min_plate_confidence or not is_valid:
             # FR-3: Never guess or fabricate a registration plate on low confidence.
+            finding = "manual_plate_check:models_disagree" if ocr_disagreed else "manual_plate_check"
+            score = 0.45
+            if ocr_disagreed:
+                score = round(
+                    max(score, 0.55) * self.thresholds.ocr_disagreement_score_multiplier, 3
+                )
+            base_meta.update(
+                {
+                    "raw_plate_candidate": norm or None,
+                    "format_valid": is_valid,
+                    "reason": (
+                        "OCR engines disagreed"
+                        if ocr_disagreed
+                        else (format_reason if not is_valid else "Below min_plate_confidence threshold")
+                    ),
+                    "manual_check_required": True,
+                }
+            )
             signal = ModuleSignal(
                 pass_id=pass_id,
                 site_id=site_id,
                 sensor_id=sensor_id,
                 module="anpr",
-                finding="manual_plate_check",
-                score=0.45,
+                finding=finding,
+                score=score,
                 confidence=round(max(0.10, min(plate_confidence, 0.70)), 3),
                 plate="UNREADABLE",
                 plate_confidence=round(max(0.0, plate_confidence), 3),
                 vehicle_category=observed_category or "unknown_heavy_vehicle",
                 evidence_uri=evidence_uri,
-                metadata={
-                    "raw_plate_candidate": norm or None,
-                    "format_valid": is_valid,
-                    "reason": format_reason if not is_valid else "Below min_plate_confidence threshold",
-                    "manual_check_required": True,
-                },
+                metadata=base_meta,
             )
             return signal, None
 
         display_plate = format_plate_display(norm)
         profile = self.records_provider.lookup_by_plate(norm)
         if profile is None:
+            base_meta.update({"record_found": False, "format_reason": format_reason})
             signal = ModuleSignal(
                 pass_id=pass_id,
                 site_id=site_id,
@@ -157,15 +165,23 @@ class ANPRService:
                 plate_confidence=round(plate_confidence, 3),
                 vehicle_category=observed_category or "unverified_heavy_vehicle",
                 evidence_uri=evidence_uri,
-                metadata={
-                    "record_found": False,
-                    "format_reason": format_reason,
-                },
+                metadata=base_meta,
             )
             return signal, None
 
         risk_score, issues = self._score_vehicle_record(profile, reference_year=reference_year)
         finding = "records_compliant" if not issues else f"records_flagged:{','.join(issues)}"
+        base_meta.update(
+            {
+                "record_found": True,
+                "fitness_valid": profile.fitness_valid,
+                "puc_valid": profile.puc_valid,
+                "insurance_valid": profile.insurance_valid,
+                "prior_verified_violations": profile.prior_verified_violations,
+                "vehicle_age_years": max(0, reference_year - profile.registration_year),
+                "issues": issues,
+            }
+        )
         signal = ModuleSignal(
             pass_id=pass_id,
             site_id=site_id,
@@ -178,15 +194,7 @@ class ANPRService:
             plate_confidence=round(plate_confidence, 3),
             vehicle_category=profile.category,
             evidence_uri=evidence_uri,
-            metadata={
-                "record_found": True,
-                "fitness_valid": profile.fitness_valid,
-                "puc_valid": profile.puc_valid,
-                "insurance_valid": profile.insurance_valid,
-                "prior_verified_violations": profile.prior_verified_violations,
-                "vehicle_age_years": max(0, reference_year - profile.registration_year),
-                "issues": issues,
-            },
+            metadata=base_meta,
         )
         return signal, profile
 
@@ -200,24 +208,39 @@ class ANPRService:
         evidence_uri: Optional[str] = None,
         ocr_full_frame_fallback: bool = False,
     ) -> Tuple[ModuleSignal, Optional[VehicleProfile]]:
-        """Run YOLOv8 plate detection + OCR on a camera frame."""
+        """Run YOLO plate detection + two-engine OCR combination on a camera frame."""
         detections = self.yolo_wrapper.detect_plate_regions(
-            frame, conf_threshold=self.thresholds.yolo_plate_conf
+            frame,
+            conf_threshold=self.thresholds.yolo_plate_conf,
+            imgsz=self.thresholds.imgsz,
         )
+        reg = self.yolo_wrapper.registry
+
         if not detections:
             if ocr_full_frame_fallback:
-                ocr_text, ocr_conf = self.yolo_wrapper.read_plate_text(frame)
-                sig, prof = self.evaluate_plate_observation(
+                ocr_res = combine_plate_ocr_engines(
+                    frame,
+                    primary=self.primary_ocr,
+                    secondary=self.secondary_ocr,
+                    thresholds=self.thresholds,
+                )
+                extra = self._ocr_metadata(
+                    ocr_res=ocr_res,
+                    detection_mode="full_frame_ocr_fallback",
+                    detected_boxes=[],
+                    detector_family=reg.detector_family,
+                    device=reg.device,
+                )
+                return self.evaluate_plate_observation(
                     pass_id=pass_id,
                     site_id=site_id,
                     sensor_id=sensor_id,
-                    plate_text=ocr_text,
-                    plate_confidence=round(ocr_conf * 0.85, 3) if ocr_text else 0.0,
+                    plate_text=ocr_res.plate_text,
+                    plate_confidence=round(ocr_res.confidence * 0.85, 3) if ocr_res.plate_text else ocr_res.confidence,
                     evidence_uri=evidence_uri,
+                    ocr_disagreed=ocr_res.disagreed,
+                    extra_metadata=extra,
                 )
-                sig.metadata["detection_mode"] = "full_frame_ocr_fallback"
-                sig.metadata["detected_boxes"] = []
-                return sig, prof
 
             sig, prof = self.evaluate_plate_observation(
                 pass_id=pass_id,
@@ -226,27 +249,68 @@ class ANPRService:
                 plate_text=None,
                 plate_confidence=0.0,
                 evidence_uri=evidence_uri,
+                extra_metadata={
+                    "detection_mode": "yolo_no_plate_found",
+                    "detected_boxes": [],
+                    "detector_family": reg.detector_family,
+                    "device": reg.device,
+                },
             )
-            sig.metadata["detection_mode"] = "yolo_no_plate_found"
-            sig.metadata["detected_boxes"] = []
             return sig, prof
 
         best_bbox, det_conf = max(detections, key=lambda item: item[1])
         x1, y1, x2, y2 = [max(0, int(c)) for c in best_bbox]
         crop = frame[y1:y2, x1:x2]
-        ocr_text, ocr_conf = self.yolo_wrapper.read_plate_text(crop)
-        combined_conf = round(min(det_conf, ocr_conf) if ocr_text else det_conf * 0.4, 3)
-        sig, prof = self.evaluate_plate_observation(
+        ocr_res = combine_plate_ocr_engines(
+            crop,
+            primary=self.primary_ocr,
+            secondary=self.secondary_ocr,
+            thresholds=self.thresholds,
+        )
+        if ocr_res.plate_text:
+            combined_conf = round(min(det_conf, ocr_res.confidence), 3)
+        elif ocr_res.disagreed:
+            combined_conf = round(min(det_conf, ocr_res.confidence), 3)
+        else:
+            combined_conf = round(det_conf * 0.4, 3)
+
+        extra = self._ocr_metadata(
+            ocr_res=ocr_res,
+            detection_mode="yolo_plate_crop",
+            detected_boxes=[{"bbox": best_bbox, "confidence": round(det_conf, 3)}],
+            detector_family=reg.detector_family,
+            device=reg.device,
+        )
+        return self.evaluate_plate_observation(
             pass_id=pass_id,
             site_id=site_id,
             sensor_id=sensor_id,
-            plate_text=ocr_text,
+            plate_text=ocr_res.plate_text,
             plate_confidence=combined_conf,
             evidence_uri=evidence_uri,
+            ocr_disagreed=ocr_res.disagreed,
+            extra_metadata=extra,
         )
-        sig.metadata["detection_mode"] = "yolo_plate_crop"
-        sig.metadata["detected_boxes"] = [{"bbox": best_bbox, "confidence": round(det_conf, 3)}]
-        return sig, prof
+
+    @staticmethod
+    def _ocr_metadata(
+        *,
+        ocr_res: CombinedOCRResult,
+        detection_mode: str,
+        detected_boxes: List[Dict[str, object]],
+        detector_family: str,
+        device: str,
+    ) -> Dict[str, object]:
+        return {
+            "detection_mode": detection_mode,
+            "detected_boxes": detected_boxes,
+            "detector_family": detector_family,
+            "device": device,
+            "ocr_agreement": ocr_res.agreement,
+            "degraded": ocr_res.degraded,
+            "model_a": ocr_res.model_a,
+            "model_b": ocr_res.model_b,
+        }
 
     @staticmethod
     def _score_vehicle_record(profile: VehicleProfile, reference_year: int) -> Tuple[float, List[str]]:

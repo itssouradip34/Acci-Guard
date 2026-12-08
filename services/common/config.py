@@ -6,7 +6,7 @@ No screening thresholds are hardcoded in service logic.
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Literal
 
 import yaml
 from pydantic import BaseModel, Field
@@ -17,7 +17,13 @@ class ANPRThresholds(BaseModel):
     min_plate_confidence: float = 0.75
     yolo_plate_conf: float = 0.25
     yolo_vehicle_conf: float = 0.25
+    imgsz: int = 640
     flag_low_confidence_for_manual_check: bool = True
+    ocr_agreement_confidence_bonus: float = 0.0
+    ocr_disagreement_score_multiplier: float = 0.70
+    ocr_disagreement_confidence_multiplier: float = 0.60
+    ocr_single_engine_confidence_multiplier: float = 0.70
+    fast_plate_ocr_model: str = "cct-s-v2-global-model"
 
 
 class LoadThresholds(BaseModel):
@@ -36,6 +42,28 @@ class ThermalThresholds(BaseModel):
     recent_braking_dampening_factor: float = 0.80
 
 
+class SmokeThresholds(BaseModel):
+    yolo_smoke_conf: float = 0.30
+    imgsz: int = 640
+    vehicle_smoke_iou_min: float = 0.05
+    temporal_window_frames: int = 5
+    min_confirm_frames: int = 3
+
+
+class AcousticThresholds(BaseModel):
+    sample_rate_hz: int = 16000
+    n_mels: int = 64
+    anomaly_warning_score: float = 0.45
+    anomaly_critical_score: float = 0.75
+
+
+class ThermalVisionThresholds(BaseModel):
+    wheel_conf_threshold: float = 0.30
+    imgsz: int = 640
+    temp_percentile: float = 95.0
+    patchcore_anomaly_threshold: float = 0.55
+
+
 class RiskLevelCutoffs(BaseModel):
     medium_min_score: float = 0.35
     high_min_score: float = 0.65
@@ -43,10 +71,19 @@ class RiskLevelCutoffs(BaseModel):
 
 class RiskEngineThresholds(BaseModel):
     weights: Dict[str, float] = Field(
-        default_factory=lambda: {"thermal": 0.40, "load": 0.35, "anpr_records": 0.25}
+        default_factory=lambda: {
+            "thermal": 0.30,
+            "load": 0.30,
+            "anpr_records": 0.20,
+            "smoke_flag": 0.10,
+            "acoustic": 0.10,
+        }
     )
     expected_pilot_modules: List[str] = Field(
         default_factory=lambda: ["anpr", "load", "thermal"]
+    )
+    optional_modules: List[str] = Field(
+        default_factory=lambda: ["smoke_flag", "acoustic"]
     )
     missing_signal_confidence_penalty: float = 0.22
     risk_levels: RiskLevelCutoffs = Field(default_factory=RiskLevelCutoffs)
@@ -73,6 +110,9 @@ class ThresholdsConfig(BaseModel):
     anpr: ANPRThresholds = Field(default_factory=ANPRThresholds)
     load: LoadThresholds = Field(default_factory=LoadThresholds)
     thermal: ThermalThresholds = Field(default_factory=ThermalThresholds)
+    smoke: SmokeThresholds = Field(default_factory=SmokeThresholds)
+    acoustic: AcousticThresholds = Field(default_factory=AcousticThresholds)
+    thermal_vision: ThermalVisionThresholds = Field(default_factory=ThermalVisionThresholds)
     risk_engine: RiskEngineThresholds = Field(default_factory=RiskEngineThresholds)
 
 
@@ -116,12 +156,21 @@ class AppSettings(BaseSettings):
     media_retention_days: int = 14
     mask_plates_for_readonly: bool = True
 
-    # Model paths (uses ResQ-Guard YOLO weights copied into ./models or D:\ResQGuard 2.0)
+    # Model registry & detector settings
+    detector_family: Literal["yolo12", "yolo11", "yolov8"] = "yolo12"
+    device: str = "cpu"
     model_dir: str = "./models"
-    plate_model_path: str = "./models/license_plate_yolov8.pt"
+    plate_model_path: str = "./models/plate_yolo12s.pt"
     vehicle_model_path: str = "./models/best.pt"
+    smoke_model_path: str = "./models/smoke_yolo12s.pt"
+    wheel_thermal_model_path: str = "./models/wheel_thermal_yolo12s.pt"
+    plate_ocr_primary: str = "fast_plate_ocr"
+    plate_ocr_secondary: str = "easyocr"
     anpr_use_yolo: bool = True
     anpr_use_ocr: bool = False
+    enable_smoke: bool = False
+    enable_acoustic: bool = False
+    enable_thermal_vision: bool = False
 
     # Authorised records provider
     records_provider: str = "mock"

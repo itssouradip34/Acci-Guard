@@ -2,9 +2,11 @@
 
 Design rules enforced:
 1. Transparent weighted rules (no black-box fusion in Phase 1).
-2. Missing expected signals reduce overall_confidence; never treated as normal.
-3. Every RiskEvent includes human-readable explanation bullets with weights and confidence.
-4. requires_human_review is locked to True.
+2. Explicit weights per module (no silent 0.20 fallback).
+3. Missing expected pilot signals reduce overall_confidence; optional modules
+   do not penalise confidence when absent.
+4. Every RiskEvent includes human-readable explanation bullets with weights and confidence.
+5. requires_human_review is locked to True.
 """
 
 from datetime import datetime, timezone
@@ -27,6 +29,16 @@ class RiskAssessmentEngine:
         self.site_config = site_config or load_pilot_site_config()
         self.cfg = self.site_config.thresholds.risk_engine
 
+    def _resolve_weight_map(self) -> Dict[str, float]:
+        weights = self.cfg.weights
+        return {
+            "thermal": weights["thermal"],
+            "load": weights["load"],
+            "anpr": weights["anpr_records"],
+            "smoke_flag": weights["smoke_flag"],
+            "acoustic": weights["acoustic"],
+        }
+
     def assess_pass(
         self,
         *,
@@ -43,11 +55,7 @@ class RiskAssessmentEngine:
         for sig in signals:
             by_module[sig.module] = sig
 
-        weight_map = {
-            "thermal": self.cfg.weights.get("thermal", 0.40),
-            "load": self.cfg.weights.get("load", 0.35),
-            "anpr": self.cfg.weights.get("anpr_records", 0.25),
-        }
+        weight_map = self._resolve_weight_map()
 
         weighted_risk_sum = 0.0
         active_weight_sum = 0.0
@@ -56,7 +64,11 @@ class RiskAssessmentEngine:
         explanations: List[str] = []
 
         for mod_name, sig in by_module.items():
-            weight = weight_map.get(mod_name, 0.20)
+            if mod_name not in weight_map:
+                raise ValueError(
+                    f"Module '{mod_name}' has no explicit configured weight in risk_engine.weights."
+                )
+            weight = weight_map[mod_name]
             weighted_risk_sum += sig.score * weight
             active_weight_sum += weight
             confidences.append(sig.confidence)
@@ -76,7 +88,9 @@ class RiskAssessmentEngine:
                 f"(score={sig.score:.2f}, confidence={sig.confidence:.2f}, weight={weight:.2f})"
             )
 
-        expected = list(self.cfg.expected_pilot_modules)
+        # Only expected_pilot_modules incur missing-signal penalties; optional_modules do not.
+        optional_set = set(self.cfg.optional_modules)
+        expected = [m for m in self.cfg.expected_pilot_modules if m not in optional_set]
         missing_modules = [m for m in expected if m not in by_module]
 
         normalized_score = (
@@ -89,7 +103,7 @@ class RiskAssessmentEngine:
                 normalized_score = max(normalized_score, 0.70)
 
         # FR-3: Unreadable plates requiring manual check must reach at least medium review tier
-        if "anpr" in by_module and by_module["anpr"].finding == "manual_plate_check":
+        if "anpr" in by_module and by_module["anpr"].finding.startswith("manual_plate_check"):
             normalized_score = max(normalized_score, self.cfg.risk_levels.medium_min_score)
 
         risk_score = round(min(1.0, max(0.0, normalized_score)), 3)
@@ -185,6 +199,10 @@ class RiskAssessmentEngine:
             checks.append("static weighbridge GVW verification")
         if "anpr" in by_module and by_module["anpr"].score >= 0.35:
             checks.append("registration/fitness/manual plate verification")
+        if "smoke_flag" in by_module and by_module["smoke_flag"].score >= 0.35:
+            checks.append("emission check")
+        if "acoustic" in by_module and by_module["acoustic"].score >= 0.35:
+            checks.append("mechanical inspection")
 
         if risk_level == "high":
             detail = ", ".join(checks) if checks else "full safety inspection"

@@ -20,8 +20,14 @@ thresholds:
     min_plate_confidence: 0.75
     yolo_plate_conf: 0.25
     yolo_vehicle_conf: 0.25
+    imgsz: 640
     # Low-confidence plates must flag for manual review; never guess plates.
     flag_low_confidence_for_manual_check: true
+    ocr_agreement_confidence_bonus: 0.0
+    ocr_disagreement_score_multiplier: 0.70
+    ocr_disagreement_confidence_multiplier: 0.60
+    ocr_single_engine_confidence_multiplier: 0.70
+    fast_plate_ocr_model: "cct-s-v2-global-model"
 
   load:
     # WIM accuracy drops at higher speeds; reduce confidence above speed_penalty_start_kmh.
@@ -39,16 +45,40 @@ thresholds:
     critical_lr_delta_c: 35.0
     recent_braking_dampening_factor: 0.80
 
+  smoke:
+    yolo_smoke_conf: 0.30
+    imgsz: 640
+    vehicle_smoke_iou_min: 0.05
+    temporal_window_frames: 5
+    min_confirm_frames: 3
+
+  acoustic:
+    sample_rate_hz: 16000
+    n_mels: 64
+    anomaly_warning_score: 0.45
+    anomaly_critical_score: 0.75
+
+  thermal_vision:
+    wheel_conf_threshold: 0.30
+    imgsz: 640
+    temp_percentile: 95.0
+    patchcore_anomaly_threshold: 0.55
+
   risk_engine:
     weights:
-      thermal: 0.40
-      load: 0.35
-      anpr_records: 0.25
-    # Missing signals lower overall confidence and trigger an explicit incomplete-signal note.
+      thermal: 0.30
+      load: 0.30
+      anpr_records: 0.20
+      smoke_flag: 0.10
+      acoustic: 0.10
+    # Missing expected pilot signals lower overall confidence; optional modules do not penalise when absent.
     expected_pilot_modules:
       - "anpr"
       - "load"
       - "thermal"
+    optional_modules:
+      - "smoke_flag"
+      - "acoustic"
     missing_signal_confidence_penalty: 0.22
     risk_levels:
       medium_min_score: 0.35
