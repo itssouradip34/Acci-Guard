@@ -25,8 +25,18 @@ class FastPlateOCR:
 
     engine_name = "fast_plate_ocr"
 
-    def __init__(self, model_name: Optional[str] = None) -> None:
-        self.model_name = model_name or ANPRThresholds().fast_plate_ocr_model
+    def __init__(
+        self,
+        model_name: Optional[str] = None,
+        unverified_confidence_fallback: Optional[float] = None,
+    ) -> None:
+        defaults = ANPRThresholds()
+        self.model_name = model_name or defaults.fast_plate_ocr_model
+        self.unverified_confidence_fallback = (
+            unverified_confidence_fallback
+            if unverified_confidence_fallback is not None
+            else defaults.ocr_unverified_confidence_fallback
+        )
         self._recognizer: Any = None
 
     def _ensure_loaded(self) -> None:
@@ -35,6 +45,18 @@ class FastPlateOCR:
         from fast_plate_ocr import LicensePlateRecognizer
 
         self._recognizer = LicensePlateRecognizer(self.model_name)
+
+    @staticmethod
+    def _extract_real_confidence(item: Any) -> Optional[float]:
+        char_probs = getattr(item, "char_probs", None)
+        if char_probs is not None:
+            arr = np.asarray(char_probs, dtype=float).ravel()
+            if arr.size > 0:
+                return float(np.mean(arr))
+        direct_conf = getattr(item, "confidence", None)
+        if isinstance(direct_conf, (int, float)):
+            return float(direct_conf)
+        return None
 
     def read(self, crop: np.ndarray) -> Tuple[Optional[str], float]:
         if crop is None or crop.size == 0:
@@ -46,25 +68,41 @@ class FastPlateOCR:
             output = self._recognizer.run(crop)
 
         text_raw: Optional[str] = None
-        conf = 0.0
+        real_conf: Optional[float] = None
+
         if isinstance(output, tuple) and len(output) == 2:
             plates, confs = output
-            text_raw = plates[0] if isinstance(plates, (list, tuple)) and plates else str(plates or "")
+            first_plate = plates[0] if isinstance(plates, (list, tuple)) and plates else plates
+            text_raw = str(first_plate or "")
             if isinstance(confs, (list, tuple, np.ndarray)) and len(confs) > 0:
-                conf = float(np.mean(confs[0]) if isinstance(confs[0], (list, tuple, np.ndarray)) else np.mean(confs))
+                arr = np.asarray(confs[0] if isinstance(confs[0], (list, tuple, np.ndarray)) else confs, dtype=float)
+                if arr.size > 0:
+                    real_conf = float(np.mean(arr))
             elif isinstance(confs, (int, float)):
-                conf = float(confs)
+                real_conf = float(confs)
         elif isinstance(output, (list, tuple)) and output:
-            text_raw = str(output[0])
-            conf = 0.80
+            first = output[0]
+            if isinstance(first, str):
+                text_raw = first
+            else:
+                text_raw = getattr(first, "plate", None) or getattr(first, "text", None)
+                if text_raw is None:
+                    text_raw = str(first)
+                real_conf = self._extract_real_confidence(first)
         elif isinstance(output, str):
             text_raw = output
-            conf = 0.80
+        elif output is not None:
+            text_raw = getattr(output, "plate", None) or getattr(output, "text", None)
+            real_conf = self._extract_real_confidence(output)
 
         norm = normalize_plate_text(text_raw or "")
         if not norm:
             return None, 0.0
-        return norm, round(max(0.0, min(1.0, conf)), 4)
+
+        # Never invent a passing confidence when the library does not return one.
+        if real_conf is None:
+            return norm, round(max(0.0, min(1.0, self.unverified_confidence_fallback)), 4)
+        return norm, round(max(0.0, min(1.0, real_conf)), 4)
 
 
 class EasyOCRReader:
@@ -72,7 +110,9 @@ class EasyOCRReader:
 
     engine_name = "easyocr"
 
-    def __init__(self) -> None:
+    def __init__(self, device: Optional[str] = None) -> None:
+        self.device = (device or get_settings().device).strip()
+        self.use_gpu = self.device.lower().startswith("cuda")
         self._reader: Any = None
 
     def _ensure_loaded(self) -> None:
@@ -80,7 +120,7 @@ class EasyOCRReader:
             return
         import easyocr
 
-        self._reader = easyocr.Reader(["en"], gpu=False, verbose=False)
+        self._reader = easyocr.Reader(["en"], gpu=self.use_gpu, verbose=False)
 
     def read(self, crop: np.ndarray) -> Tuple[Optional[str], float]:
         if crop is None or crop.size == 0:
@@ -99,10 +139,14 @@ class EasyOCRReader:
 
 def build_ocr_engine(engine_name: str, thresholds: Optional[ANPRThresholds] = None) -> PlateOCR:
     key = engine_name.strip().lower()
+    cfg = thresholds or ANPRThresholds()
     if key == "fast_plate_ocr":
-        return FastPlateOCR(model_name=(thresholds.fast_plate_ocr_model if thresholds else None))
+        return FastPlateOCR(
+            model_name=cfg.fast_plate_ocr_model,
+            unverified_confidence_fallback=cfg.ocr_unverified_confidence_fallback,
+        )
     if key == "easyocr":
-        return EasyOCRReader()
+        return EasyOCRReader(device=get_settings().device)
     raise ValueError(f"Unsupported OCR engine '{engine_name}'.")
 
 
@@ -214,12 +258,15 @@ def combine_plate_ocr_engines(
         )
 
     # Differ: if exactly one passes Indian plate format validator, take the valid one.
+    # If the other engine returned nothing at all, apply a confidence penalty.
     if text_a != text_b:
+        one_returned_nothing = bool(text_a) != bool(text_b)
+        mult = cfg.ocr_single_read_confidence_multiplier if one_returned_nothing else 1.0
         if valid_a and not valid_b:
             return CombinedOCRResult(
                 plate_text=text_a,
-                confidence=round(conf_a, 4),
-                agreement="validator_resolved_a",
+                confidence=round(conf_a * mult, 4),
+                agreement="single_read_a" if one_returned_nothing else "validator_resolved_a",
                 disagreed=False,
                 degraded=False,
                 model_a=out_a,
@@ -228,15 +275,15 @@ def combine_plate_ocr_engines(
         if valid_b and not valid_a:
             return CombinedOCRResult(
                 plate_text=text_b,
-                confidence=round(conf_b, 4),
-                agreement="validator_resolved_b",
+                confidence=round(conf_b * mult, 4),
+                agreement="single_read_b" if one_returned_nothing else "validator_resolved_b",
                 disagreed=False,
                 degraded=False,
                 model_a=out_a,
                 model_b=out_b,
             )
 
-    # Neither valid, or both valid with DIFFERENT plates -> true disagreement / manual_plate_check
+    # Neither valid, or both valid with DIFFERENT plates -> route to manual_plate_check
     has_conflict = bool(text_a and text_b and text_a != text_b)
     disagree_conf = round(min(conf_a, conf_b) * cfg.ocr_disagreement_confidence_multiplier, 4)
     return CombinedOCRResult(

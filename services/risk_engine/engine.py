@@ -24,6 +24,10 @@ from services.common.schemas import (
 from services.common.security import hash_plate, mask_plate
 
 
+class UnsupportedModuleError(ValueError):
+    """Raised when a signal's module is not supported by the risk engine."""
+
+
 class RiskAssessmentEngine:
     def __init__(self, site_config: Optional[PilotSiteConfig] = None) -> None:
         self.site_config = site_config or load_pilot_site_config()
@@ -32,12 +36,21 @@ class RiskAssessmentEngine:
     def _resolve_weight_map(self) -> Dict[str, float]:
         weights = self.cfg.weights
         return {
-            "thermal": weights["thermal"],
-            "load": weights["load"],
-            "anpr": weights["anpr_records"],
-            "smoke_flag": weights["smoke_flag"],
-            "acoustic": weights["acoustic"],
+            "thermal": weights.get("thermal", 0.30),
+            "load": weights.get("load", 0.30),
+            "anpr": weights.get("anpr_records", 0.20),
+            "smoke_flag": weights.get("smoke_flag", 0.10),
+            "acoustic": weights.get("acoustic", 0.10),
         }
+
+    def validate_signal_supported(self, signal: ModuleSignal) -> None:
+        weight_map = self._resolve_weight_map()
+        if signal.module not in weight_map:
+            supported = ", ".join(sorted(weight_map.keys()))
+            raise UnsupportedModuleError(
+                f"Module '{signal.module}' is not configured in risk_engine.weights "
+                f"(supported: {supported})."
+            )
 
     def assess_pass(
         self,
@@ -65,7 +78,7 @@ class RiskAssessmentEngine:
 
         for mod_name, sig in by_module.items():
             if mod_name not in weight_map:
-                raise ValueError(
+                raise UnsupportedModuleError(
                     f"Module '{mod_name}' has no explicit configured weight in risk_engine.weights."
                 )
             weight = weight_map[mod_name]

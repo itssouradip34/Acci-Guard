@@ -50,8 +50,39 @@ def test_api_security_and_end_to_end_screening_flow(tmp_path, monkeypatch) -> No
         )
         assert bad_ingest.status_code == 401
 
-        # 3. Valid sensor ingestion creates a RiskEvent with requires_human_review=True
+        # 2b. Unsupported module (wheel_vision / body_condition) returns 422 and persists nothing
         sensor_headers = {"X-Sensor-Key": get_settings().sensor_ingest_key}
+        for unsupported_mod in ("wheel_vision", "body_condition"):
+            bad_mod_resp = client.post(
+                "/signals",
+                headers=sensor_headers,
+                json={
+                    "pass_id": f"PASS-UNSUP-{unsupported_mod}",
+                    "site_id": "vidyasagar-setu-approach-east",
+                    "sensor_id": "CAM-VS-EXT-01",
+                    "module": unsupported_mod,
+                    "finding": "defect_detected",
+                    "score": 0.65,
+                    "confidence": 0.80,
+                },
+            )
+            assert bad_mod_resp.status_code == 422
+
+        with db_mod.SessionLocal() as verify_db:
+            assert (
+                verify_db.query(db_mod.SignalRecord)
+                .filter(db_mod.SignalRecord.pass_id.like("PASS-UNSUP-%"))
+                .count()
+                == 0
+            )
+            assert (
+                verify_db.query(db_mod.RiskEventRecord)
+                .filter(db_mod.RiskEventRecord.pass_id.like("PASS-UNSUP-%"))
+                .count()
+                == 0
+            )
+
+        # 3. Valid sensor ingestion creates a RiskEvent with requires_human_review=True
         good_ingest = client.post(
             "/signals",
             headers=sensor_headers,

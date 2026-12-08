@@ -116,11 +116,11 @@ class ANPRService:
         if not norm or plate_confidence < self.thresholds.min_plate_confidence or not is_valid:
             # FR-3: Never guess or fabricate a registration plate on low confidence.
             finding = "manual_plate_check:models_disagree" if ocr_disagreed else "manual_plate_check"
-            score = 0.45
-            if ocr_disagreed:
-                score = round(
-                    max(score, 0.55) * self.thresholds.ocr_disagreement_score_multiplier, 3
-                )
+            score = (
+                max(0.45, self.thresholds.ocr_disagreement_score)
+                if ocr_disagreed
+                else 0.45
+            )
             base_meta.update(
                 {
                     "raw_plate_candidate": norm or None,

@@ -24,9 +24,11 @@ thresholds:
     # Low-confidence plates must flag for manual review; never guess plates.
     flag_low_confidence_for_manual_check: true
     ocr_agreement_confidence_bonus: 0.0
-    ocr_disagreement_score_multiplier: 0.70
     ocr_disagreement_confidence_multiplier: 0.60
+    ocr_disagreement_score: 0.55
     ocr_single_engine_confidence_multiplier: 0.70
+    ocr_single_read_confidence_multiplier: 0.85
+    ocr_unverified_confidence_fallback: 0.25
     fast_plate_ocr_model: "cct-s-v2-global-model"
 
   load:

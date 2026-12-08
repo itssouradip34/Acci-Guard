@@ -52,7 +52,7 @@ from services.common.security import (
     sign_audit_payload,
     verify_sensor_ingest_key,
 )
-from services.risk_engine.engine import RiskAssessmentEngine
+from services.risk_engine.engine import RiskAssessmentEngine, UnsupportedModuleError
 from services.vehicle_health.load.checker import LoadVerificationService
 from services.vehicle_health.thermal.screener import ThermalScreeningService
 
@@ -153,6 +153,9 @@ def _ensure_utc(dt: datetime) -> datetime:
 
 
 def _persist_and_assess_signal(db: Session, signal: ModuleSignal) -> RiskEvent:
+    engine = RiskAssessmentEngine(load_pilot_site_config())
+    engine.validate_signal_supported(signal)
+
     event_bus.publish_signal(signal)
 
     existing_sig = db.get(SignalRecord, str(signal.signal_id))
@@ -209,7 +212,6 @@ def _persist_and_assess_signal(db: Session, signal: ModuleSignal) -> RiskEvent:
             if profile is not None:
                 break
 
-    engine = RiskAssessmentEngine(load_pilot_site_config())
     risk_event = engine.assess_pass(
         pass_id=signal.pass_id,
         site_id=signal.site_id,
@@ -359,7 +361,13 @@ def create_app() -> FastAPI:
         _sensor_key: str = Depends(verify_sensor_ingest_key),
         db: Session = Depends(get_db),
     ) -> SignalIngestResponse:
-        risk_event = _persist_and_assess_signal(db, signal)
+        try:
+            risk_event = _persist_and_assess_signal(db, signal)
+        except UnsupportedModuleError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=str(exc),
+            ) from exc
         return SignalIngestResponse(
             signal_id=str(signal.signal_id),
             pass_id=signal.pass_id,

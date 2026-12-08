@@ -4,13 +4,16 @@ Loads runtime environment settings and pilot-site YAML thresholds.
 No screening thresholds are hardcoded in service logic.
 """
 
+import logging
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger("krsip.config")
 
 
 class ANPRThresholds(BaseModel):
@@ -20,9 +23,11 @@ class ANPRThresholds(BaseModel):
     imgsz: int = 640
     flag_low_confidence_for_manual_check: bool = True
     ocr_agreement_confidence_bonus: float = 0.0
-    ocr_disagreement_score_multiplier: float = 0.70
     ocr_disagreement_confidence_multiplier: float = 0.60
+    ocr_disagreement_score: float = 0.55
     ocr_single_engine_confidence_multiplier: float = 0.70
+    ocr_single_read_confidence_multiplier: float = 0.85
+    ocr_unverified_confidence_fallback: float = 0.25
     fast_plate_ocr_model: str = "cct-s-v2-global-model"
 
 
@@ -88,6 +93,25 @@ class RiskEngineThresholds(BaseModel):
     missing_signal_confidence_penalty: float = 0.22
     risk_levels: RiskLevelCutoffs = Field(default_factory=RiskLevelCutoffs)
     requires_human_review_locked: bool = True
+
+    @model_validator(mode="after")
+    def validate_weights_with_defaults(self) -> "RiskEngineThresholds":
+        defaults = {
+            "thermal": 0.30,
+            "load": 0.30,
+            "anpr_records": 0.20,
+            "smoke_flag": 0.10,
+            "acoustic": 0.10,
+        }
+        missing_keys = [k for k in defaults if k not in self.weights]
+        if missing_keys:
+            logger.warning(
+                "RiskEngineThresholds.weights missing keys %s; applying documented defaults.",
+                missing_keys,
+            )
+            for k in missing_keys:
+                self.weights[k] = defaults[k]
+        return self
 
 
 class SiteMetadata(BaseModel):

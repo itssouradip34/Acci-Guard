@@ -2,9 +2,10 @@
 
 Supports switching detector families via config (KRSIP_DETECTOR_FAMILY:
 yolo12 | yolo11 | yolov8), configurable device (cpu | cuda:0 | mps),
-and explicit availability reporting when model weights are absent.
+slot enable flags, and fallback to legacy plate weights with warning.
 """
 
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,15 +16,20 @@ from pydantic import BaseModel
 
 from services.common.config import AppSettings, get_settings
 
+logger = logging.getLogger("krsip.model_registry")
+
 DetectorFamily = Literal["yolo12", "yolo11", "yolov8"]
 ModelSlot = Literal["plate", "vehicle", "smoke", "wheel_thermal"]
 
 
 class ModelAvailability(BaseModel):
     slot: str
+    enabled: bool
     path: str
+    resolved_path: Optional[str] = None
     exists: bool
     loaded: bool
+    fallback_used: bool = False
     detector_family: DetectorFamily
     device: str
     family_mismatch_warning: Optional[str] = None
@@ -34,7 +40,10 @@ class _RegisteredModel:
     slot: str
     path: Path
     enabled: bool = True
+    fallback_path: Optional[Path] = None
     instance: Any = None
+    resolved_path: Optional[Path] = None
+    fallback_used: bool = False
 
 
 def _default_yolo_loader(model_path: str) -> Any:
@@ -59,11 +68,15 @@ class ModelRegistry:
         self.device: str = self.settings.device
         self._loader: Callable[[str], Any] = yolo_loader or _default_yolo_loader
 
+        plate_path = Path(self.settings.plate_model_path)
+        plate_fallback = plate_path.parent / "license_plate_yolov8.pt"
+
         self._slots: Dict[str, _RegisteredModel] = {
             "plate": _RegisteredModel(
                 slot="plate",
-                path=Path(self.settings.plate_model_path),
+                path=plate_path,
                 enabled=self.settings.anpr_use_yolo,
+                fallback_path=plate_fallback,
             ),
             "vehicle": _RegisteredModel(
                 slot="vehicle",
@@ -82,21 +95,44 @@ class ModelRegistry:
             ),
         }
 
+    def _resolve_weights_path(self, entry: _RegisteredModel) -> Optional[Path]:
+        if entry.path.exists():
+            entry.resolved_path = entry.path
+            entry.fallback_used = False
+            return entry.path
+        if entry.fallback_path is not None and entry.fallback_path.exists():
+            if not entry.fallback_used:
+                logger.warning(
+                    "Configured %s weights '%s' not found; falling back to legacy weights '%s'.",
+                    entry.slot,
+                    entry.path,
+                    entry.fallback_path,
+                )
+            entry.resolved_path = entry.fallback_path
+            entry.fallback_used = True
+            return entry.fallback_path
+        entry.resolved_path = None
+        entry.fallback_used = False
+        return None
+
     def is_available(self, slot: str) -> bool:
         entry = self._slots.get(slot)
-        if entry is None:
+        if entry is None or not entry.enabled:
             return False
-        return entry.path.exists()
+        return self._resolve_weights_path(entry) is not None
 
     def get_model(self, slot: str) -> Any:
         entry = self._slots.get(slot)
         if entry is None:
             raise KeyError(f"Unknown model slot '{slot}'.")
+        if not entry.enabled:
+            return None
         if entry.instance is not None:
             return entry.instance
-        if not entry.path.exists():
+        target = self._resolve_weights_path(entry)
+        if target is None:
             return None
-        entry.instance = self._loader(str(entry.path))
+        entry.instance = self._loader(str(target))
         return entry.instance
 
     def predict_boxes(
@@ -108,7 +144,8 @@ class ModelRegistry:
         imgsz: int = 640,
     ) -> List[tuple[List[float], float, int]]:
         """Run YOLO detection on a BGR frame; returns [(xyxy, conf, cls_id), ...]."""
-        if frame is None or frame.size == 0:
+        entry = self._slots.get(slot)
+        if entry is None or not entry.enabled or frame is None or frame.size == 0:
             return []
         model = self.get_model(slot)
         if model is None:
@@ -133,19 +170,22 @@ class ModelRegistry:
     def report_availability(self) -> Dict[str, ModelAvailability]:
         report: Dict[str, ModelAvailability] = {}
         for slot, entry in self._slots.items():
-            path_str = str(entry.path)
+            resolved = self._resolve_weights_path(entry) if entry.enabled else None
+            active_path = resolved or entry.path
             mismatch: Optional[str] = None
-            lower_name = entry.path.name.lower()
-            if self.detector_family == "yolo12" and "yolov8" in lower_name:
+            if self.detector_family == "yolo12" and "yolov8" in active_path.name.lower():
                 mismatch = (
-                    "Configured detector_family is yolo12, but weights filename indicates yolov8. "
+                    "Configured detector_family is yolo12, but active weights filename indicates yolov8. "
                     "Retrain on yolo12 before production use."
                 )
             report[slot] = ModelAvailability(
                 slot=slot,
-                path=path_str,
-                exists=entry.path.exists(),
+                enabled=entry.enabled,
+                path=str(entry.path),
+                resolved_path=str(resolved) if resolved is not None else None,
+                exists=resolved is not None if entry.enabled else entry.path.exists(),
                 loaded=entry.instance is not None,
+                fallback_used=entry.fallback_used,
                 detector_family=self.detector_family,
                 device=self.device,
                 family_mismatch_warning=mismatch,

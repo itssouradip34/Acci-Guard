@@ -4,6 +4,8 @@
 3. Risk-engine explicit weights, optional_modules, and recommendation text
 """
 
+import logging
+import sys
 from types import SimpleNamespace
 from typing import Optional, Tuple
 
@@ -11,12 +13,12 @@ import numpy as np
 import pytest
 
 from services.anpr.detector import ANPRService, YOLODetectorWrapper
-from services.anpr.ocr import combine_plate_ocr_engines
-from services.common.config import ANPRThresholds, AppSettings, PilotSiteConfig
+from services.anpr.ocr import EasyOCRReader, FastPlateOCR, combine_plate_ocr_engines
+from services.common.config import ANPRThresholds, AppSettings, PilotSiteConfig, RiskEngineThresholds
 from services.common.model_registry import ModelRegistry
 from services.common.records_provider import MockVehicleRecordsProvider
 from services.common.schemas import ModuleSignal, VehicleProfile
-from services.risk_engine.engine import RiskAssessmentEngine
+from services.risk_engine.engine import RiskAssessmentEngine, UnsupportedModuleError
 
 
 class _FakeTensorItem:
@@ -174,6 +176,18 @@ def test_two_engine_ocr_combination_rules() -> None:
     assert res_degraded.degraded is True
     assert res_degraded.confidence == pytest.approx(0.90 * 0.70, abs=1e-4)
 
+    # 5. One engine reads valid text and the other returns nothing -> reduced confidence
+    res_single_read = combine_plate_ocr_engines(
+        crop,
+        primary=_StubOCR("fast_plate_ocr", "WB01AB1234", 0.90),
+        secondary=_StubOCR("easyocr", None, 0.0),
+        thresholds=thresholds,
+    )
+    assert res_single_read.plate_text == "WB01AB1234"
+    assert res_single_read.agreement == "single_read_a"
+    assert res_single_read.confidence < 0.90
+    assert res_single_read.confidence == pytest.approx(0.90 * 0.85, abs=1e-4)
+
 
 def test_anpr_service_screen_frame_with_dual_ocr_and_mock_yolo(tmp_path) -> None:
     plate_weights = tmp_path / "plate_yolo12s.pt"
@@ -216,6 +230,7 @@ def test_anpr_service_screen_frame_with_dual_ocr_and_mock_yolo(tmp_path) -> None
     assert prof is None
     assert sig.plate == "UNREADABLE"
     assert sig.finding == "manual_plate_check:models_disagree"
+    assert sig.score >= 0.45
     assert sig.metadata["model_a"]["text"] == "WB01AB1234"
     assert sig.metadata["model_b"]["text"] == "WB02CD5678"
     assert sig.metadata["detector_family"] == "yolo12"
@@ -320,8 +335,8 @@ def test_risk_engine_explicit_weights_optional_modules_and_recommendations() -> 
     assert "mechanical inspection" in ev_with_opt.recommended_action
     assert "violation" not in ev_with_opt.recommended_action.lower()
 
-    # Unconfigured module must fail loudly instead of silently receiving 0.20 fallback
-    with pytest.raises(ValueError, match="no explicit configured weight"):
+    # Unconfigured module must fail loudly with UnsupportedModuleError instead of silent 0.20 fallback
+    with pytest.raises(UnsupportedModuleError, match="no explicit configured weight"):
         engine.assess_pass(
             pass_id="PASS-W3",
             site_id="vidyasagar-setu-approach-east",
@@ -338,3 +353,130 @@ def test_risk_engine_explicit_weights_optional_modules_and_recommendations() -> 
                 )
             ],
         )
+
+
+def test_registry_falls_back_to_legacy_plate_weights_and_respects_enabled_flags(tmp_path, caplog) -> None:
+    legacy_plate = tmp_path / "license_plate_yolov8.pt"
+    legacy_plate.write_bytes(b"legacy-v8")
+    smoke_weights = tmp_path / "smoke_yolo12s.pt"
+    smoke_weights.write_bytes(b"smoke-v12")
+
+    load_calls = []
+    mock_model = _MockYOLOModel(_FakeBoxes([[5, 5, 80, 30]], [0.88], [0]))
+
+    def fake_loader(path: str):
+        load_calls.append(path)
+        return mock_model
+
+    settings = AppSettings(
+        detector_family="yolo12",
+        device="cpu",
+        plate_model_path=str(tmp_path / "plate_yolo12s.pt"),  # missing on purpose
+        vehicle_model_path=str(tmp_path / "missing_vehicle.pt"),
+        smoke_model_path=str(smoke_weights),
+        wheel_thermal_model_path=str(tmp_path / "missing_wheel.pt"),
+        anpr_use_yolo=True,
+        enable_smoke=False,  # disabled even though file exists
+    )
+    reg = ModelRegistry(settings=settings, yolo_loader=fake_loader)
+    frame = np.zeros((100, 120, 3), dtype=np.uint8)
+
+    with caplog.at_level(logging.WARNING):
+        plate_boxes = reg.predict_boxes("plate", frame)
+    assert len(plate_boxes) == 1
+    assert load_calls == [str(legacy_plate)]
+    assert "falling back to legacy weights" in caplog.text
+
+    avail = reg.report_availability()
+    assert avail["plate"].fallback_used is True
+    assert avail["plate"].resolved_path == str(legacy_plate)
+    assert avail["plate"].family_mismatch_warning is not None
+
+    # Disabled slot must never load or predict even when weights exist on disk
+    assert reg.is_available("smoke") is False
+    assert reg.get_model("smoke") is None
+    assert reg.predict_boxes("smoke", frame) == []
+    assert len(load_calls) == 1
+
+    # Disabling anpr_use_yolo prevents loading plate model too
+    settings_no_anpr = AppSettings(
+        plate_model_path=str(legacy_plate),
+        anpr_use_yolo=False,
+    )
+    reg_no_anpr = ModelRegistry(settings=settings_no_anpr, yolo_loader=fake_loader)
+    assert reg_no_anpr.is_available("plate") is False
+    assert reg_no_anpr.predict_boxes("plate", frame) == []
+    assert len(load_calls) == 1
+
+
+def test_fast_plate_ocr_never_invents_confidence_and_reads_real_predictions() -> None:
+    crop = np.zeros((32, 100, 3), dtype=np.uint8)
+
+    # 1. Plain string/list without confidence must return low fallback (< min_plate_confidence)
+    ocr_plain = FastPlateOCR()
+    ocr_plain._recognizer = SimpleNamespace(run=lambda _c, return_confidence=True: ["WB01AB1234"])
+    text1, conf1 = ocr_plain.read(crop)
+    assert text1 == "WB01AB1234"
+    assert conf1 < ANPRThresholds().min_plate_confidence
+    assert conf1 == pytest.approx(0.25, abs=1e-4)
+
+    # 2. PlatePrediction-style object with char_probs returns real mean confidence
+    ocr_pred = FastPlateOCR()
+    pred_obj = SimpleNamespace(plate="WB01AB1234", char_probs=np.array([0.92, 0.90, 0.94, 0.88]))
+    ocr_pred._recognizer = SimpleNamespace(run=lambda _c, return_confidence=True: [pred_obj])
+    text2, conf2 = ocr_pred.read(crop)
+    assert text2 == "WB01AB1234"
+    assert conf2 == pytest.approx(0.91, abs=1e-4)
+
+
+def test_easyocr_respects_krsip_device(monkeypatch) -> None:
+    captured_gpu_flags = []
+
+    class _FakeReader:
+        def __init__(self, langs, gpu=True, verbose=False):
+            captured_gpu_flags.append(gpu)
+
+        def readtext(self, crop):
+            return [([], "WB01AB1234", 0.89)]
+
+    monkeypatch.setitem(sys.modules, "easyocr", SimpleNamespace(Reader=_FakeReader))
+
+    crop = np.zeros((32, 100, 3), dtype=np.uint8)
+    cpu_reader = EasyOCRReader(device="cpu")
+    assert cpu_reader.use_gpu is False
+    cpu_reader.read(crop)
+
+    cuda_reader = EasyOCRReader(device="cuda:0")
+    assert cuda_reader.use_gpu is True
+    cuda_reader.read(crop)
+
+    assert captured_gpu_flags == [False, True]
+
+
+def test_older_config_missing_new_weights_uses_defaults() -> None:
+    legacy_thresholds = RiskEngineThresholds(
+        weights={"thermal": 0.40, "load": 0.35, "anpr_records": 0.25}
+    )
+    assert legacy_thresholds.weights["smoke_flag"] == 0.10
+    assert legacy_thresholds.weights["acoustic"] == 0.10
+
+    cfg = PilotSiteConfig()
+    # Even if mutated directly after construction, .get() prevents KeyError
+    cfg.thresholds.risk_engine.weights = {"thermal": 0.40, "load": 0.35, "anpr_records": 0.25}
+    engine = RiskAssessmentEngine(site_config=cfg)
+    ev = engine.assess_pass(
+        pass_id="PASS-LEGACY-CFG",
+        site_id="vidyasagar-setu-approach-east",
+        signals=[
+            ModuleSignal(
+                pass_id="PASS-LEGACY-CFG",
+                site_id="vidyasagar-setu-approach-east",
+                sensor_id="CAM-VS-IR-01",
+                module="thermal",
+                finding="thermal_normal",
+                score=0.0,
+                confidence=0.9,
+            )
+        ],
+    )
+    assert ev.risk_level == "low"
