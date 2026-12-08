@@ -228,3 +228,5 @@ Always: synthetic or consented data only in the repo; no real plates or faces co
 8. Evaluation harness extensions and reports (Step 9).
 
 Do not start step 7 before steps 1-6 pass their tests and each has an eval report.
+
+> **Experiment Note (Acoustic Datasets):** Any dataset inspection, slicing, or exploratory audio scripts placed under `ml/experiments/sound/` are standalone experiments outside the roadmap. They do **not** touch `services/vehicle_health/acoustic/`, do **not** start Step 7, and do **not** satisfy the Step 7 evaluation report gate.

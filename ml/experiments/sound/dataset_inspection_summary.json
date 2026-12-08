@@ -1,0 +1,97 @@
+{
+  "rashmi": {
+    "repo_id": "RashmiKarunarathne/MyDataSet",
+    "splits": [
+      "train (flat directory MyDataSet/*.wav)"
+    ],
+    "columns": [
+      "audio_file (filename-encoded label)",
+      "recording_id"
+    ],
+    "label_counts": {
+      "belt_issue": 59,
+      "healthy": 83,
+      "misfire": 111,
+      "tappet_issue": 68
+    },
+    "total_recordings": 321,
+    "exported_16k_mono": 321,
+    "export_errors": [],
+    "original_sample_rates": {
+      "44100": 109,
+      "48000": 212
+    },
+    "original_channels": {
+      "1": 172,
+      "2": 149
+    },
+    "duration_sec": {
+      "min": 1.22,
+      "mean": 6.77,
+      "max": 28.67
+    }
+  },
+  "kwerimoto": {
+    "repo_id": "rayyyyy007/kwerimoto-engine-sounds",
+    "license": "other (research and education; Revix/AudioSet YouTube clips + RashmiKarunarathne/MyDataSet)",
+    "total_rows": 1067,
+    "columns": [
+      "file_name",
+      "label",
+      "split",
+      "group",
+      "source_dataset",
+      "original_file",
+      "source_recording",
+      "knock_source",
+      "synthetic",
+      "vehicle_tag",
+      "duration_s",
+      "original_sample_rate",
+      "original_channels",
+      "original_duration_s",
+      "sha256"
+    ],
+    "splits": {
+      "train": 721,
+      "test": 154,
+      "validation": 154,
+      "real_test": 38
+    },
+    "label_counts": {
+      "engine_knock": 608,
+      "healthy": 351,
+      "misfire": 108
+    },
+    "source_dataset_counts": {
+      "revix": 557,
+      "audioset": 322,
+      "huggingface": 188
+    },
+    "split_by_label": {
+      "real_test": {
+        "engine_knock": 38,
+        "healthy": 0,
+        "misfire": 0
+      },
+      "test": {
+        "engine_knock": 85,
+        "healthy": 53,
+        "misfire": 16
+      },
+      "train": {
+        "engine_knock": 399,
+        "healthy": 246,
+        "misfire": 76
+      },
+      "validation": {
+        "engine_knock": 86,
+        "healthy": 52,
+        "misfire": 16
+      }
+    },
+    "unique_groups": 721,
+    "overlap_with_rashmi_by_source_tag": 188,
+    "overlap_with_rashmi_by_sha256": 188
+  }
+}

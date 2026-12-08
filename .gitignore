@@ -18,10 +18,14 @@ dashboard/dist/
 *.tsbuildinfo
 .vite/
 
-# Generated synthetic media / logs / caches
+# Generated synthetic media / logs / caches / training artifacts
 logs/
 tmp/
 .cache/
+training/runs/
+training/data/
+ml/experiments/sound/data/
+data/sound/
 data/synthetic/*.jpg
 data/synthetic/*.png
 !data/synthetic/.gitkeep
