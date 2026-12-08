@@ -420,13 +420,80 @@ def test_fast_plate_ocr_never_invents_confidence_and_reads_real_predictions() ->
     assert conf1 < ANPRThresholds().min_plate_confidence
     assert conf1 == pytest.approx(0.25, abs=1e-4)
 
-    # 2. PlatePrediction-style object with char_probs returns real mean confidence
+    # 2. PlatePrediction-style object with char_probs returns real minimum confidence
     ocr_pred = FastPlateOCR()
     pred_obj = SimpleNamespace(plate="WB01AB1234", char_probs=np.array([0.92, 0.90, 0.94, 0.88]))
     ocr_pred._recognizer = SimpleNamespace(run=lambda _c, return_confidence=True: [pred_obj])
     text2, conf2 = ocr_pred.read(crop)
     assert text2 == "WB01AB1234"
-    assert conf2 == pytest.approx(0.91, abs=1e-4)
+    assert conf2 == pytest.approx(0.88, abs=1e-4)
+
+    # 3. One low-probability character (mean 0.912, min 0.45) must pull below min_plate_confidence
+    low_char_pred = SimpleNamespace(
+        plate="WB01AB1234",
+        char_probs=np.array([0.98, 0.97, 0.45, 0.96, 0.99, 0.95, 0.94, 0.96, 0.97, 0.95]),
+    )
+    ocr_pred._recognizer = SimpleNamespace(run=lambda _c, return_confidence=True: [low_char_pred])
+    text3, conf3 = ocr_pred.read(crop)
+    assert text3 == "WB01AB1234"
+    assert conf3 == pytest.approx(0.45, abs=1e-4)
+    assert conf3 < ANPRThresholds().min_plate_confidence
+
+    sig, prof = ANPRService(records_provider=MockVehicleRecordsProvider()).evaluate_plate_observation(
+        pass_id="PASS-LOW-CHAR",
+        site_id="vidyasagar-setu-approach-east",
+        sensor_id="CAM-VS-ANPR-01",
+        plate_text=text3,
+        plate_confidence=conf3,
+    )
+    assert prof is None
+    assert sig.plate == "UNREADABLE"
+    assert sig.finding == "manual_plate_check"
+
+
+def test_model_registry_catches_import_and_load_errors(tmp_path, caplog) -> None:
+    plate_weights = tmp_path / "plate_yolo12s.pt"
+    plate_weights.write_bytes(b"corrupt")
+    frame = np.zeros((100, 120, 3), dtype=np.uint8)
+
+    for exc_to_raise in (ImportError("No module named 'ultralytics'"), RuntimeError("corrupt weights")):
+        calls = []
+
+        def failing_loader(_path: str, exc=exc_to_raise):
+            calls.append(_path)
+            raise exc
+
+        reg = ModelRegistry(
+            settings=AppSettings(plate_model_path=str(plate_weights)),
+            yolo_loader=failing_loader,
+        )
+        with caplog.at_level(logging.ERROR):
+            assert reg.get_model("plate") is None
+        assert str(exc_to_raise) in caplog.text
+        assert reg.is_available("plate") is False
+        assert reg.predict_boxes("plate", frame) == []
+        # Broken loader must not be retried once marked unavailable
+        assert len(calls) == 1
+
+        avail = reg.report_availability()["plate"]
+        assert avail.available is False
+        assert avail.loaded is False
+        assert str(exc_to_raise) in (avail.load_error or "")
+
+        # ANPRService.screen_frame degrades cleanly to manual_plate_check
+        anpr = ANPRService(
+            records_provider=MockVehicleRecordsProvider(),
+            yolo_wrapper=YOLODetectorWrapper(registry=reg),
+        )
+        sig, prof = anpr.screen_frame(
+            pass_id="PASS-LOAD-ERR",
+            site_id="vidyasagar-setu-approach-east",
+            sensor_id="CAM-VS-ANPR-01",
+            frame=frame,
+        )
+        assert prof is None
+        assert sig.plate == "UNREADABLE"
+        assert sig.finding == "manual_plate_check"
 
 
 def test_easyocr_respects_krsip_device(monkeypatch) -> None:

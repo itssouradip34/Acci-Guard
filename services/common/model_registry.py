@@ -25,11 +25,13 @@ ModelSlot = Literal["plate", "vehicle", "smoke", "wheel_thermal"]
 class ModelAvailability(BaseModel):
     slot: str
     enabled: bool
+    available: bool
     path: str
     resolved_path: Optional[str] = None
     exists: bool
     loaded: bool
     fallback_used: bool = False
+    load_error: Optional[str] = None
     detector_family: DetectorFamily
     device: str
     family_mismatch_warning: Optional[str] = None
@@ -44,6 +46,8 @@ class _RegisteredModel:
     instance: Any = None
     resolved_path: Optional[Path] = None
     fallback_used: bool = False
+    load_failed: bool = False
+    load_error: Optional[str] = None
 
 
 def _default_yolo_loader(model_path: str) -> Any:
@@ -117,7 +121,7 @@ class ModelRegistry:
 
     def is_available(self, slot: str) -> bool:
         entry = self._slots.get(slot)
-        if entry is None or not entry.enabled:
+        if entry is None or not entry.enabled or entry.load_failed:
             return False
         return self._resolve_weights_path(entry) is not None
 
@@ -125,14 +129,37 @@ class ModelRegistry:
         entry = self._slots.get(slot)
         if entry is None:
             raise KeyError(f"Unknown model slot '{slot}'.")
-        if not entry.enabled:
+        if not entry.enabled or entry.load_failed:
             return None
         if entry.instance is not None:
             return entry.instance
         target = self._resolve_weights_path(entry)
         if target is None:
             return None
-        entry.instance = self._loader(str(target))
+        try:
+            entry.instance = self._loader(str(target))
+        except ImportError as exc:
+            logger.error(
+                "Missing dependency while loading %s model from '%s': %s",
+                slot,
+                target,
+                exc,
+            )
+            entry.load_failed = True
+            entry.load_error = str(exc)
+            entry.instance = None
+            return None
+        except Exception as exc:
+            logger.error(
+                "Failed to load %s model from '%s': %s",
+                slot,
+                target,
+                exc,
+            )
+            entry.load_failed = True
+            entry.load_error = str(exc)
+            entry.instance = None
+            return None
         return entry.instance
 
     def predict_boxes(
@@ -181,11 +208,13 @@ class ModelRegistry:
             report[slot] = ModelAvailability(
                 slot=slot,
                 enabled=entry.enabled,
+                available=bool(entry.enabled and resolved is not None and not entry.load_failed),
                 path=str(entry.path),
                 resolved_path=str(resolved) if resolved is not None else None,
                 exists=resolved is not None if entry.enabled else entry.path.exists(),
                 loaded=entry.instance is not None,
                 fallback_used=entry.fallback_used,
+                load_error=entry.load_error,
                 detector_family=self.detector_family,
                 device=self.device,
                 family_mismatch_warning=mismatch,
@@ -195,3 +224,5 @@ class ModelRegistry:
     def clear_cache(self) -> None:
         for entry in self._slots.values():
             entry.instance = None
+            entry.load_failed = False
+            entry.load_error = None

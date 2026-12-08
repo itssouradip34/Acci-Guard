@@ -52,7 +52,7 @@ class FastPlateOCR:
         if char_probs is not None:
             arr = np.asarray(char_probs, dtype=float).ravel()
             if arr.size > 0:
-                return float(np.mean(arr))
+                return float(np.min(arr))
         direct_conf = getattr(item, "confidence", None)
         if isinstance(direct_conf, (int, float)):
             return float(direct_conf)
@@ -77,7 +77,7 @@ class FastPlateOCR:
             if isinstance(confs, (list, tuple, np.ndarray)) and len(confs) > 0:
                 arr = np.asarray(confs[0] if isinstance(confs[0], (list, tuple, np.ndarray)) else confs, dtype=float)
                 if arr.size > 0:
-                    real_conf = float(np.mean(arr))
+                    real_conf = float(np.min(arr))
             elif isinstance(confs, (int, float)):
                 real_conf = float(confs)
         elif isinstance(output, (list, tuple)) and output:
