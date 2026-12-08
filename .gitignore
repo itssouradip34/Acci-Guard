@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Secrets & local DB
+.env
+.env.local
+*.db
+*.sqlite3
+
+# Node / Dashboard
+dashboard/node_modules/
+dashboard/dist/
+*.tsbuildinfo
+.vite/
+
+# Generated synthetic media / logs / caches
+logs/
+tmp/
+.cache/
+data/synthetic/*.jpg
+data/synthetic/*.png
+!data/synthetic/.gitkeep

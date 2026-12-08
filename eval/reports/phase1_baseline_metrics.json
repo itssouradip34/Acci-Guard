@@ -1,0 +1,84 @@
+{
+  "generated_at": "2026-12-08T07:46:02.588945+00:00",
+  "dataset": "synthetic_vidyasagar_setu_phase1",
+  "sample_count": 120,
+  "overall_risk_engine": {
+    "tp": 96,
+    "fp": 0,
+    "fn": 0,
+    "tn": 24,
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1": 1.0,
+    "false_alarm_rate": 0.0
+  },
+  "modules": {
+    "load_verification": {
+      "tp": 40,
+      "fp": 0,
+      "fn": 20,
+      "tn": 60,
+      "precision": 1.0,
+      "recall": 0.6667,
+      "f1": 0.8,
+      "false_alarm_rate": 0.0
+    },
+    "thermal_screening": {
+      "tp": 40,
+      "fp": 0,
+      "fn": 0,
+      "tn": 60,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "false_alarm_rate": 0.0
+    }
+  },
+  "by_condition": {
+    "clear_day": {
+      "tp": 24,
+      "fp": 0,
+      "fn": 0,
+      "tn": 6,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "false_alarm_rate": 0.0
+    },
+    "high_speed": {
+      "tp": 24,
+      "fp": 0,
+      "fn": 0,
+      "tn": 6,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "false_alarm_rate": 0.0
+    },
+    "monsoon_rain": {
+      "tp": 24,
+      "fp": 0,
+      "fn": 0,
+      "tn": 6,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "false_alarm_rate": 0.0
+    },
+    "night_low_light": {
+      "tp": 24,
+      "fp": 0,
+      "fn": 0,
+      "tn": 6,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "false_alarm_rate": 0.0
+    }
+  },
+  "confidence_sanity": {
+    "mean_full_sensor_confidence": 0.8239,
+    "mean_missing_sensor_confidence": 0.6696
+  },
+  "failure_cases_sample": []
+}

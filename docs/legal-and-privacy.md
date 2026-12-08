@@ -1,0 +1,26 @@
+# Legal, Privacy, and Governance (India DPDP Act 2023 & Motor Vehicles Act)
+
+## 1. Purpose Limitation & Human Review
+* KRSIP operates strictly as a **pre-screening decision-support system** (`flags and refers`).
+* Automated challans, automated e-enforcement, or automated physical immobilization are explicitly prohibited.
+* Every alert enforces `requires_human_review = true`.
+
+## 2. Synthetic Data Policy in Development
+* **Zero real personal data** (real number plates, driver faces, real registration owner names) may be committed to this repository.
+* Synthetic demo plates use fictional formats such as `WB-XX-1234` or clearly marked synthetic sequences (`WB-99-ZZ-...`).
+
+## 3. Data Minimization & Retention
+* Media retention is configurable via `KRSIP_MEDIA_RETENTION_DAYS` (default `14` days for unflagged/dismissed passes) and `config/pilot_site.yaml`.
+* Only cropped evidence frames relevant to a flagged anomaly are retained for officer review.
+* Confirmed enforcement referrals are subject to statutory retention periods configured by the operating authority.
+
+## 4. Authorised Registry Access & Role Masking
+* Registry lookups run behind `VehicleRecordsProvider` (`MockVehicleRecordsProvider` in Phase 0/1).
+* Production VAHAN / Sarathi integration requires written authorization, mTLS/API credentials, and legal approval (`TODO: confirm with West Bengal Transport Dept / Kolkata Police`).
+* Read-only / auditor roles receive masked plates (`WB-XX-****`) and SHA-256 plate hashes.
+
+## 5. Audit Logging
+* Every `POST /alerts/{event_id}/action`, login attempt, and vehicle record lookup writes a tamper-evident entry (`HMAC-SHA256` signed) to the audit log table.
+
+## 6. Phase 3 Gate (Cabin Monitoring)
+* Driver drowsiness, cabin occupancy, and licence verification **must not be built or deployed** until legal counsel documents lawful basis under the **Digital Personal Data Protection Act, 2023** and applicable **Motor Vehicles Act** rules.

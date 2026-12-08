@@ -1,0 +1,60 @@
+# KRSIP Pilot Site Configuration (Phase 1)
+# All thresholds are configurable here; services must never hardcode thresholds.
+
+site:
+  site_id: "vidyasagar-setu-approach-east"
+  name: "Vidyasagar Setu (Second Hooghly Bridge) - Kolkata Approach"
+  corridor: "AJC Bose Road -> Vidyasagar Setu Toll Plaza Approach"
+  latitude: 22.5562
+  longitude: 88.3292
+  protected_segment: "Vidyasagar Setu Main Span"
+  active_phase: 1
+
+sensors:
+  anpr_camera_id: "CAM-VS-ANPR-01"
+  thermal_camera_id: "CAM-VS-IR-01"
+  wim_sensor_id: "WIM-VS-LANE1-01"
+
+thresholds:
+  anpr:
+    min_plate_confidence: 0.75
+    yolo_plate_conf: 0.25
+    yolo_vehicle_conf: 0.25
+    # Low-confidence plates must flag for manual review; never guess plates.
+    flag_low_confidence_for_manual_check: true
+
+  load:
+    # WIM accuracy drops at higher speeds; reduce confidence above speed_penalty_start_kmh.
+    warning_overload_pct: 5.0
+    critical_overload_pct: 15.0
+    wim_speed_penalty_start_kmh: 45.0
+    wim_base_confidence: 0.92
+
+  thermal:
+    # Surface brake/hub temps adjusted for ambient temperature.
+    default_ambient_temp_c: 30.0
+    warning_above_ambient_c: 55.0
+    critical_above_ambient_c: 85.0
+    warning_lr_delta_c: 20.0
+    critical_lr_delta_c: 35.0
+    recent_braking_dampening_factor: 0.80
+
+  risk_engine:
+    weights:
+      thermal: 0.40
+      load: 0.35
+      anpr_records: 0.25
+    # Missing signals lower overall confidence and trigger an explicit incomplete-signal note.
+    expected_pilot_modules:
+      - "anpr"
+      - "load"
+      - "thermal"
+    missing_signal_confidence_penalty: 0.22
+    risk_levels:
+      medium_min_score: 0.35
+      high_min_score: 0.65
+    requires_human_review_locked: true
+
+retention:
+  media_ttl_days: 14
+  confirmed_incident_ttl_days: 365

@@ -1,0 +1,10 @@
+[project]
+name = "krsip"
+version = "0.1.0"
+description = "Kolkata Road Safety Intelligence Platform (Phase 0 & Phase 1)"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"

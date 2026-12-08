@@ -1,0 +1,46 @@
+# GCP Cloud Run service template for KRSIP API (region: asia-south1 Mumbai)
+# Deploy after creating Cloud SQL, Secret Manager entries, and GCS bucket.
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: krsip-api
+  labels:
+    cloud.googleapis.com/location: asia-south1
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "1"
+        autoscaling.knative.dev/maxScale: "10"
+        run.googleapis.com/ingress: internal-and-cloud-load-balancing
+    spec:
+      serviceAccountName: krsip-api-sa@PROJECT_ID.iam.gserviceaccount.com
+      containers:
+        - image: asia-south1-docker.pkg.dev/PROJECT_ID/krsip/api:latest
+          ports:
+            - containerPort: 8080
+          env:
+            - name: KRSIP_ENV
+              value: production
+            - name: KRSIP_MEDIA_RETENTION_DAYS
+              value: "14"
+            - name: KRSIP_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: krsip-jwt-secret
+                  key: latest
+            - name: KRSIP_AUDIT_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: krsip-audit-key
+                  key: latest
+            - name: KRSIP_SENSOR_INGEST_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: krsip-sensor-key
+                  key: latest
+            - name: KRSIP_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: krsip-database-url
+                  key: latest
