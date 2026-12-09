@@ -35,24 +35,17 @@ jobs:
           --health-timeout 5s
           --health-retries 10
 
-      minio:
-        image: minio/minio:latest
-        env:
-          MINIO_ROOT_USER: minioadmin
-          MINIO_ROOT_PASSWORD: minioadmin_change_me
-        ports:
-          - 9000:9000
-        options: >-
-          --health-cmd "mc ready local"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-        entrypoint: >
-          sh -c "minio server /data"
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Start MinIO service container
+        run: |
+          docker run -d --name krsip-minio \
+            -p 9000:9000 \
+            -e MINIO_ROOT_USER=minioadmin \
+            -e MINIO_ROOT_PASSWORD=minioadmin_change_me \
+            minio/minio:RELEASE.2024-10-13T13-34-11Z server /data
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
@@ -83,8 +76,15 @@ jobs:
                       time.sleep(1)
               else:
                   raise RuntimeError(f"Service {host}:{port} not reachable")
-          with urllib.request.urlopen("http://localhost:9000/minio/health/live", timeout=5) as r:
-              assert r.status == 200
+          for _ in range(30):
+              try:
+                  with urllib.request.urlopen("http://localhost:9000/minio/health/live", timeout=3) as r:
+                      if r.status == 200:
+                          break
+              except Exception:
+                  time.sleep(1)
+          else:
+              raise RuntimeError("MinIO health check failed")
           print("Postgres, Redis, and MinIO are healthy.")
           EOF
 
@@ -117,3 +117,7 @@ jobs:
           KRSIP_PLATE_HMAC_KEY_ID: krsip-plate-hmac-ci-v1
         run: |
           pytest tests/ -v -rs
+
+      - name: Stop MinIO container
+        if: always()
+        run: docker rm -f krsip-minio || true
