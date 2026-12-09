@@ -714,6 +714,12 @@ export function App() {
                           (detailAlert.applied_thresholds as { risk_engine?: { weights?: unknown } })
                             ?.risk_engine?.weights ?? {}
                         )}
+                        {Array.isArray((detailAlert.applied_thresholds as { body_zones?: unknown })?.body_zones) && (
+                          <div style={{ marginTop: "4px", color: "#475569" }}>
+                            Configured Body Zones:{" "}
+                            {((detailAlert.applied_thresholds as { body_zones: string[] }).body_zones).join(", ")}
+                          </div>
+                        )}
                       </div>
                     </div>
                   )}
@@ -757,8 +763,12 @@ export function App() {
                             <td style={{ fontSize: "12px", color: "#334155" }} className="mono">
                               {sig.module === "load" && sig.metadata.measured_gvw_kg
                                 ? `Measured: ${sig.metadata.measured_gvw_kg} kg / Permitted: ${sig.metadata.permitted_gvw_kg ?? "N/A"} kg (${sig.metadata.overload_margin_pct ?? 0}% margin @ ${sig.metadata.speed_kmh ?? "-"} km/h)`
-                                : sig.module === "thermal" && sig.metadata.max_wheel_temp_c
-                                ? `Max: ${sig.metadata.max_wheel_temp_c}°C (Ambient: ${sig.metadata.ambient_temp_c}°C) | L-R Delta: ${sig.metadata.max_left_right_delta_c}°C`
+                                : sig.module === "thermal_wheel" && sig.metadata.max_wheel_temp_c
+                                ? `Peak: ${sig.metadata.max_wheel_temp_c}°C (Ambient: ${sig.metadata.ambient_temp_c}°C) | L-R Asym: ${sig.metadata.left_right_asymmetry_c ?? sig.metadata.max_left_right_delta_c}°C | Wheel vs Avg: ${sig.metadata.wheel_vs_vehicle_avg_c ?? "-"}°C${sig.metadata.registered_thermal_box ? ` | ROI: ${JSON.stringify(sig.metadata.registered_thermal_box)}` : ""}`
+                                : sig.module === "thermal_body" && sig.metadata.zone_vs_ambient_c
+                                ? `Hotspot: ${sig.metadata.hotspot_zone ?? "-"} (+${sig.metadata.max_zone_excess_above_ambient_c ?? "-"}°C) | Zone vs Ambient: ${JSON.stringify(sig.metadata.zone_vs_ambient_c)}`
+                                : (sig.module === "visual_wheel" || sig.module === "visual_body") && sig.metadata.registered_thermal_box
+                                ? `${sig.metadata.defects ? `Defects: ${JSON.stringify(sig.metadata.defects)} | ` : ""}${sig.metadata.affected_zone ? `Zone: ${sig.metadata.affected_zone} | ` : ""}Vis->IR ROI: ${JSON.stringify(sig.metadata.registered_thermal_box)} (${sig.metadata.calibration_id ?? "homography"})`
                                 : JSON.stringify(sig.metadata)}
                             </td>
                           </tr>

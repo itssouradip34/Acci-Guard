@@ -1,4 +1,4 @@
-"""Milestone 2 worker pipeline routing uploaded media through synthetic stub modules."""
+"""Worker pipeline routing uploaded media through synthetic stub modules."""
 
 from typing import Dict, List
 
@@ -12,7 +12,10 @@ from .stubs import (
     StubAudioSignalGenerator,
     StubLoadAnalyzer,
     StubSmokeAnalyzer,
-    StubThermalAnalyzer,
+    StubThermalBodyAnalyzer,
+    StubThermalWheelAnalyzer,
+    StubVisualBodyAnalyzer,
+    StubVisualWheelAnalyzer,
     WorkerAnalysisJob,
 )
 
@@ -23,7 +26,10 @@ class IngestionWorker:
     def __init__(self) -> None:
         self._analyzers: Dict[str, StubAnalyzer] = {
             "anpr": StubANPRAnalyzer(),
-            "thermal": StubThermalAnalyzer(),
+            "thermal_wheel": StubThermalWheelAnalyzer(),
+            "thermal_body": StubThermalBodyAnalyzer(),
+            "visual_wheel": StubVisualWheelAnalyzer(),
+            "visual_body": StubVisualBodyAnalyzer(),
             "smoke_flag": StubSmokeAnalyzer(),
             "load": StubLoadAnalyzer(),
             "acoustic": StubAudioSignalGenerator(),
@@ -31,9 +37,9 @@ class IngestionWorker:
 
     def select_modules_for_media(self, media_kind: MediaKind, metadata: Dict) -> List[str]:
         if media_kind in ("image", "video"):
-            mods = ["anpr", "smoke_flag"]
+            mods = ["anpr", "visual_wheel", "visual_body", "smoke_flag"]
         elif media_kind == "thermal_frame":
-            mods = ["thermal"]
+            mods = ["thermal_wheel", "thermal_body"]
         elif media_kind == "audio":
             mods = ["acoustic"]
         else:

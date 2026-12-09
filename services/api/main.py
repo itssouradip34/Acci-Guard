@@ -233,8 +233,12 @@ def _upsert_site_record(
     active_phase: int,
     sensor_inv: Dict[str, Any],
     road_ctx: Dict[str, Any],
+    body_zones: Optional[List[str]] = None,
+    homography_cal: Optional[Dict[str, Any]] = None,
 ) -> SiteRecord:
     key_hashes = _configured_site_key_hashes(site_id)
+    zones_json = json.dumps(body_zones or ["engine_area", "cargo_area", "tyres", "brake_hub", "exhaust"])
+    homography_json = json.dumps(homography_cal) if homography_cal is not None else None
     existing = db.get(SiteRecord, site_id)
     if existing is None:
         row = SiteRecord(
@@ -247,6 +251,8 @@ def _upsert_site_record(
             active_phase=active_phase,
             sensor_inventory_json=json.dumps(sensor_inv),
             road_context_json=json.dumps(road_ctx),
+            body_zones_json=zones_json,
+            homography_matrix_json=homography_json,
             sensor_key_hashes_json=json.dumps(key_hashes),
         )
         db.add(row)
@@ -259,6 +265,8 @@ def _upsert_site_record(
     existing.active_phase = active_phase
     existing.sensor_inventory_json = json.dumps(sensor_inv)
     existing.road_context_json = json.dumps(road_ctx)
+    existing.body_zones_json = zones_json
+    existing.homography_matrix_json = homography_json
     existing.sensor_key_hashes_json = json.dumps(key_hashes)
     return existing
 
@@ -277,6 +285,8 @@ def _sync_pilot_site(db: Session) -> SiteRecord:
         active_phase=site_meta.active_phase,
         sensor_inv=site_cfg.sensors.model_dump(),
         road_ctx=site_meta.road_context.model_dump(),
+        body_zones=list(site_meta.body_zones),
+        homography_cal=site_meta.homography_calibration.model_dump(),
     )
     catalog = load_risk_rules_catalog()
     for s in catalog.sites:
@@ -292,6 +302,8 @@ def _sync_pilot_site(db: Session) -> SiteRecord:
                 active_phase=s.active_phase,
                 sensor_inv=s.sensors.model_dump(),
                 road_ctx=s.road_context.model_dump(),
+                body_zones=list(s.body_zones),
+                homography_cal=s.homography_calibration.model_dump(),
             )
     db.commit()
     return primary
@@ -308,7 +320,9 @@ def _expected_modules_for_site(site_row: SiteRecord) -> List[str]:
     if inv.get("wim_sensor_id"):
         modules.append("load")
     if inv.get("thermal_camera_id"):
-        modules.append("thermal")
+        modules.extend(["thermal_wheel", "thermal_body"])
+    if inv.get("visible_camera_id") or inv.get("anpr_camera_id"):
+        modules.extend(["visual_wheel", "visual_body"])
     return modules or load_pilot_site_config().sensors.expected_modules()
 
 
@@ -1109,6 +1123,15 @@ def create_app() -> FastAPI:
                     "active_phase": s.active_phase,
                     "sensors": json.loads(s.sensor_inventory_json or "{}"),
                     "road_context": json.loads(s.road_context_json or "{}"),
+                    "body_zones": json.loads(
+                        s.body_zones_json
+                        or '["engine_area", "cargo_area", "tyres", "brake_hub", "exhaust"]'
+                    ),
+                    "homography_calibration": (
+                        json.loads(s.homography_matrix_json)
+                        if s.homography_matrix_json
+                        else None
+                    ),
                     "total_passes": sum(c.total_screened for c in counters),
                     "unflagged_passes": sum(c.unflagged_count for c in counters),
                     "flagged_passes": len(events),
@@ -1548,7 +1571,7 @@ def create_app() -> FastAPI:
             )
 
         if body.left_wheel_temp_c is not None and body.right_wheel_temp_c is not None:
-            thermal_sig = ThermalScreeningService(site_cfg.thresholds.thermal).evaluate_thermal(
+            thermal_sig = ThermalScreeningService(site_cfg.thresholds.thermal).evaluate_thermal_wheel(
                 pass_id=pass_id,
                 site_id=site_cfg.site.site_id,
                 sensor_id=site_cfg.sensors.thermal_camera_id,

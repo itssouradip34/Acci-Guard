@@ -72,7 +72,7 @@ def test_load_verification_overload_and_speed_confidence() -> None:
 
 def test_thermal_screening_asymmetry_and_recent_braking() -> None:
     svc = ThermalScreeningService()
-    hot_sig = svc.evaluate_thermal(
+    hot_sig = svc.evaluate_thermal_wheel(
         pass_id="PASS-T1",
         site_id="vidyasagar-setu-approach-east",
         sensor_id="CAM-VS-IR-01",
@@ -81,10 +81,11 @@ def test_thermal_screening_asymmetry_and_recent_braking() -> None:
         ambient_temp_c=32.0,
         recent_braking=False,
     )
+    assert hot_sig.module == "thermal_wheel"
     assert hot_sig.finding in ("brake_overheat_critical", "brake_thermal_critical_asymmetry")
     assert hot_sig.score >= 0.70
 
-    dampened_sig = svc.evaluate_thermal(
+    dampened_sig = svc.evaluate_thermal_wheel(
         pass_id="PASS-T2",
         site_id="vidyasagar-setu-approach-east",
         sensor_id="CAM-VS-IR-01",
@@ -123,7 +124,7 @@ def test_risk_engine_penalizes_missing_signals_and_locks_human_review() -> None:
         vehicle_profile=profile,
     )
     assert event.requires_human_review is True
-    assert "thermal" in event.missing_modules
+    assert "thermal_wheel" in event.missing_modules
     assert event.overall_confidence < 0.75
     assert any("missing signal" in line.lower() for line in event.explanation)
 
@@ -148,7 +149,7 @@ def test_unreadable_plate_routes_to_at_least_medium_review() -> None:
         measured_gvw_kg=31000,
         permitted_gvw_kg=None,
     )
-    therm_sig = thermal_svc.evaluate_thermal(
+    therm_sig = thermal_svc.evaluate_thermal_wheel(
         pass_id="PASS-UNREAD-01",
         site_id="vidyasagar-setu-approach-east",
         sensor_id="CAM-VS-IR-01",

@@ -125,18 +125,69 @@ def generate_synthetic_passes(count: int = 60, seed: int = 20261205) -> List[Syn
             signals.append(load_sig)
 
         if include_thermal:
-            thermal_sig = thermal_svc.evaluate_thermal(
+            wheel_avg = (sum(left_temps) + sum(right_temps)) / max(1, len(left_temps) + len(right_temps))
+            thermal_sig = thermal_svc.evaluate_thermal_wheel(
                 pass_id=pass_id,
                 site_id=site_id,
                 sensor_id=site_cfg.sensors.thermal_camera_id,
                 left_wheel_temps_c=left_temps,
                 right_wheel_temps_c=right_temps,
                 ambient_temp_c=ambient,
+                vehicle_avg_temp_c=ambient + 18.0 if not expected_thermal else wheel_avg - 25.0,
                 recent_braking=recent_braking,
                 plate=anpr_sig.plate,
             )
             thermal_sig.timestamp = ts + timedelta(seconds=2)
             signals.append(thermal_sig)
+
+            zone_temps = {
+                "engine_area": ambient + rng.uniform(22.0, 35.0),
+                "cargo_area": ambient + rng.uniform(5.0, 15.0),
+                "tyres": max(left_temps) if expected_thermal else ambient + rng.uniform(16.0, 28.0),
+                "brake_hub": max(left_temps) if expected_thermal else ambient + rng.uniform(20.0, 34.0),
+                "exhaust": ambient + rng.uniform(40.0, 58.0),
+            }
+            tbody_sig = thermal_svc.evaluate_thermal_body(
+                pass_id=pass_id,
+                site_id=site_id,
+                sensor_id=site_cfg.sensors.thermal_camera_id,
+                zone_temps_c=zone_temps,
+                ambient_temp_c=ambient,
+                plate=anpr_sig.plate,
+            )
+            tbody_sig.timestamp = ts + timedelta(seconds=2)
+            signals.append(tbody_sig)
+
+        signals.append(
+            ModuleSignal(
+                pass_id=pass_id,
+                timestamp=ts + timedelta(seconds=2),
+                site_id=site_id,
+                sensor_id=site_cfg.sensors.visible_camera_id,
+                module="visual_wheel",
+                finding="stub_visual_wheel_tread_wear_warning" if expected_thermal else "stub_visual_wheel_clear",
+                score=0.45 if expected_thermal else 0.05,
+                confidence=0.84,
+                plate=anpr_sig.plate,
+                model_version="stub",
+                metadata={"stub": True, "model_version": "stub", "is_synthetic": True},
+            )
+        )
+        signals.append(
+            ModuleSignal(
+                pass_id=pass_id,
+                timestamp=ts + timedelta(seconds=2),
+                site_id=site_id,
+                sensor_id=site_cfg.sensors.visible_camera_id,
+                module="visual_body",
+                finding="stub_visual_body_clear",
+                score=0.05,
+                confidence=0.82,
+                plate=anpr_sig.plate,
+                model_version="stub",
+                metadata={"stub": True, "model_version": "stub", "is_synthetic": True},
+            )
+        )
 
         has_compliance_issue = (
             resolved_profile is not None

@@ -8,13 +8,50 @@ import base64
 import logging
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import yaml
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger("krsip.config")
+
+DEFAULT_BODY_ZONES: List[str] = [
+    "engine_area",
+    "cargo_area",
+    "tyres",
+    "brake_hub",
+    "exhaust",
+]
+
+
+class BodyZoneThreshold(BaseModel):
+    warning_above_ambient_c: float = 40.0
+    critical_above_ambient_c: float = 70.0
+    visual_defect_warning_score: float = 0.45
+    visual_defect_critical_score: float = 0.75
+
+
+class HomographyCalibration(BaseModel):
+    calibration_id: str = "synthetic-homography-v1"
+    calibrated: bool = False
+    visible_resolution: Tuple[int, int] = (640, 480)
+    thermal_resolution: Tuple[int, int] = (384, 288)
+    matrix_3x3: List[List[float]] = Field(
+        default_factory=lambda: [
+            [0.6, 0.0, 0.0],
+            [0.0, 0.6, 0.0],
+            [0.0, 0.0, 1.0],
+        ]
+    )
+    notes: Optional[str] = None
+
+    @field_validator("matrix_3x3")
+    @classmethod
+    def validate_matrix_shape(cls, value: List[List[float]]) -> List[List[float]]:
+        if len(value) != 3 or any(len(row) != 3 for row in value):
+            raise ValueError("homography matrix_3x3 must have shape 3x3.")
+        return [[float(cell) for cell in row] for row in value]
 
 
 class ANPRThresholds(BaseModel):
@@ -45,6 +82,8 @@ class ThermalThresholds(BaseModel):
     critical_above_ambient_c: float = 85.0
     warning_lr_delta_c: float = 20.0
     critical_lr_delta_c: float = 35.0
+    warning_vs_vehicle_avg_c: float = 28.0
+    critical_vs_vehicle_avg_c: float = 55.0
     recent_braking_dampening_factor: float = 0.80
 
 
@@ -73,12 +112,37 @@ class ThermalVisionThresholds(BaseModel):
 RoadContextType = Literal["straight", "normal_bend", "sharp_bend", "bridge"]
 
 
+def _default_body_zone_thresholds(
+    *, scale: float = 1.0
+) -> Dict[str, BodyZoneThreshold]:
+    """Build configurable per-zone thresholds scaled by road-context strictness."""
+    base = {
+        "engine_area": (45.0, 75.0, 0.50, 0.78),
+        "cargo_area": (30.0, 55.0, 0.45, 0.74),
+        "tyres": (40.0, 68.0, 0.40, 0.72),
+        "brake_hub": (55.0, 85.0, 0.40, 0.70),
+        "exhaust": (75.0, 115.0, 0.50, 0.80),
+    }
+    return {
+        zone: BodyZoneThreshold(
+            warning_above_ambient_c=round(warn_c * scale, 1),
+            critical_above_ambient_c=round(crit_c * scale, 1),
+            visual_defect_warning_score=round(max(0.25, min(0.85, v_warn * scale)), 2),
+            visual_defect_critical_score=round(max(0.45, min(0.95, v_crit * scale)), 2),
+        )
+        for zone, (warn_c, crit_c, v_warn, v_crit) in base.items()
+    }
+
+
 class RoadContextThresholdProfile(BaseModel):
     calibrated: bool = False
     medium_min_score: float = 0.35
     high_min_score: float = 0.65
     severe_single_module_score: float = 0.80
     weights: Optional[Dict[str, float]] = None
+    body_zone_thresholds: Dict[str, BodyZoneThreshold] = Field(
+        default_factory=_default_body_zone_thresholds
+    )
 
 
 class SiteRuleOverride(BaseModel):
@@ -99,24 +163,32 @@ class RiskLevelCutoffs(BaseModel):
 def _default_road_context_profiles() -> Dict[RoadContextType, RoadContextThresholdProfile]:
     return {
         "straight": RoadContextThresholdProfile(
+            calibrated=False,
             medium_min_score=0.48,
             high_min_score=0.78,
             severe_single_module_score=0.85,
+            body_zone_thresholds=_default_body_zone_thresholds(scale=1.08),
         ),
         "normal_bend": RoadContextThresholdProfile(
+            calibrated=False,
             medium_min_score=0.40,
             high_min_score=0.70,
             severe_single_module_score=0.82,
+            body_zone_thresholds=_default_body_zone_thresholds(scale=1.0),
         ),
         "sharp_bend": RoadContextThresholdProfile(
+            calibrated=False,
             medium_min_score=0.33,
             high_min_score=0.62,
             severe_single_module_score=0.78,
+            body_zone_thresholds=_default_body_zone_thresholds(scale=0.90),
         ),
         "bridge": RoadContextThresholdProfile(
+            calibrated=False,
             medium_min_score=0.30,
             high_min_score=0.58,
             severe_single_module_score=0.75,
+            body_zone_thresholds=_default_body_zone_thresholds(scale=0.85),
         ),
     }
 
@@ -126,20 +198,30 @@ class RiskEngineThresholds(BaseModel):
     calibrated: bool = False
     weights: Dict[str, float] = Field(
         default_factory=lambda: {
-            "thermal": 0.30,
-            "load": 0.30,
+            "thermal_wheel": 0.20,
+            "thermal_body": 0.15,
+            "visual_wheel": 0.10,
+            "visual_body": 0.10,
+            "load": 0.25,
             "anpr_records": 0.20,
             "smoke_flag": 0.10,
             "acoustic": 0.10,
         }
     )
     expected_pilot_modules: List[str] = Field(
-        default_factory=lambda: ["anpr", "load", "thermal"]
+        default_factory=lambda: [
+            "anpr",
+            "load",
+            "thermal_wheel",
+            "thermal_body",
+            "visual_wheel",
+            "visual_body",
+        ]
     )
     optional_modules: List[str] = Field(
         default_factory=lambda: ["smoke_flag", "acoustic"]
     )
-    missing_signal_confidence_penalty: float = 0.22
+    missing_signal_confidence_penalty: float = 0.12
     risk_levels: RiskLevelCutoffs = Field(default_factory=RiskLevelCutoffs)
     road_context_profiles: Dict[RoadContextType, RoadContextThresholdProfile] = Field(
         default_factory=_default_road_context_profiles
@@ -150,8 +232,11 @@ class RiskEngineThresholds(BaseModel):
     @model_validator(mode="after")
     def validate_weights_with_defaults(self) -> "RiskEngineThresholds":
         defaults = {
-            "thermal": 0.30,
-            "load": 0.30,
+            "thermal_wheel": 0.20,
+            "thermal_body": 0.15,
+            "visual_wheel": 0.10,
+            "visual_body": 0.10,
+            "load": 0.25,
             "anpr_records": 0.20,
             "smoke_flag": 0.10,
             "acoustic": 0.10,
@@ -186,12 +271,17 @@ class SiteMetadata(BaseModel):
     protected_segment: str = "Vidyasagar Setu Main Span"
     active_phase: int = 1
     road_context: RoadContext = Field(default_factory=RoadContext)
+    body_zones: List[str] = Field(default_factory=lambda: list(DEFAULT_BODY_ZONES))
+    homography_calibration: HomographyCalibration = Field(
+        default_factory=HomographyCalibration
+    )
 
 
 class SensorInventory(BaseModel):
     anpr_camera_id: str = "CAM-VS-ANPR-01"
     thermal_camera_id: str = "CAM-VS-IR-01"
     wim_sensor_id: str = "WIM-VS-LANE1-01"
+    visible_camera_id: str = "CAM-VS-VIS-01"
 
     def expected_modules(self) -> List[str]:
         modules: List[str] = []
@@ -200,7 +290,9 @@ class SensorInventory(BaseModel):
         if self.wim_sensor_id:
             modules.append("load")
         if self.thermal_camera_id:
-            modules.append("thermal")
+            modules.extend(["thermal_wheel", "thermal_body"])
+        if self.visible_camera_id or self.anpr_camera_id:
+            modules.extend(["visual_wheel", "visual_body"])
         return modules
 
 
@@ -229,6 +321,10 @@ class SiteDefinition(BaseModel):
     active_phase: int = 2
     road_context: RoadContext = Field(default_factory=RoadContext)
     sensors: SensorInventory = Field(default_factory=SensorInventory)
+    body_zones: List[str] = Field(default_factory=lambda: list(DEFAULT_BODY_ZONES))
+    homography_calibration: HomographyCalibration = Field(
+        default_factory=HomographyCalibration
+    )
 
 
 class RiskRulesCatalog(BaseModel):
@@ -439,6 +535,10 @@ def load_pilot_site_config(path: str | Path | None = None) -> PilotSiteConfig:
         merged_overrides = dict(catalog.site_overrides)
         merged_overrides.update(cfg.thresholds.risk_engine.site_overrides)
         cfg.thresholds.risk_engine.site_overrides = merged_overrides
+    for s_def in catalog.sites:
+        if s_def.site_id == cfg.site.site_id:
+            cfg.site.body_zones = list(s_def.body_zones)
+            cfg.site.homography_calibration = s_def.homography_calibration
     return cfg
 
 

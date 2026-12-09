@@ -43,8 +43,11 @@ class RiskAssessmentEngine:
         if override_weights:
             weights.update(override_weights)
         return {
-            "thermal": weights.get("thermal", 0.30),
-            "load": weights.get("load", 0.30),
+            "thermal_wheel": weights.get("thermal_wheel", 0.20),
+            "thermal_body": weights.get("thermal_body", 0.15),
+            "visual_wheel": weights.get("visual_wheel", 0.10),
+            "visual_body": weights.get("visual_body", 0.10),
+            "load": weights.get("load", 0.25),
             "anpr": weights.get("anpr_records", weights.get("anpr", 0.20)),
             "smoke_flag": weights.get("smoke_flag", 0.10),
             "acoustic": weights.get("acoustic", 0.10),
@@ -110,6 +113,22 @@ class RiskAssessmentEngine:
         else:
             calibrated = self.cfg.calibrated
 
+        from services.common.config import DEFAULT_BODY_ZONES, load_risk_rules_catalog
+
+        catalog = load_risk_rules_catalog()
+        site_def = next((s for s in catalog.sites if s.site_id == site_id), None)
+        body_zones = list(
+            site_def.body_zones
+            if site_def is not None
+            else (self.site_config.site.body_zones or DEFAULT_BODY_ZONES)
+        )
+        raw_zone_thresh = ctx_profile.body_zone_thresholds if ctx_profile is not None else {}
+        zone_thresholds = {
+            z: raw_zone_thresh[z].model_dump()
+            for z in body_zones
+            if z in raw_zone_thresh
+        }
+
         return {
             "ruleset_version": ruleset_version,
             "calibrated": bool(calibrated),
@@ -119,6 +138,8 @@ class RiskAssessmentEngine:
             "severe_single_module_score": float(severe_min),
             "weight_map": weight_map,
             "expected_modules": expected_modules,
+            "body_zones": body_zones,
+            "body_zone_thresholds": zone_thresholds,
         }
 
     def validate_signal_supported(self, signal: ModuleSignal) -> None:
@@ -262,6 +283,8 @@ class RiskAssessmentEngine:
             "calibrated": calibrated,
             "site_id": site_id,
             "road_context_type": active_context,
+            "body_zones": resolved.get("body_zones", []),
+            "body_zone_thresholds": resolved.get("body_zone_thresholds", {}),
             "risk_engine": {
                 "weights": weight_map,
                 "risk_levels": {
@@ -353,8 +376,14 @@ class RiskAssessmentEngine:
         site_name: str,
     ) -> str:
         checks: List[str] = []
-        if "thermal" in by_module and by_module["thermal"].score >= 0.35:
+        if "thermal_wheel" in by_module and by_module["thermal_wheel"].score >= 0.35:
             checks.append("brake/wheel-hub thermal & mechanical check")
+        if "thermal_body" in by_module and by_module["thermal_body"].score >= 0.35:
+            checks.append("body-zone IR hotspot check")
+        if "visual_wheel" in by_module and by_module["visual_wheel"].score >= 0.35:
+            checks.append("tyre/lug-nut physical wheel check")
+        if "visual_body" in by_module and by_module["visual_body"].score >= 0.35:
+            checks.append("body structural/securing check")
         if "load" in by_module and by_module["load"].score >= 0.35:
             checks.append("static weighbridge GVW verification")
         if "anpr" in by_module and by_module["anpr"].score >= 0.35:

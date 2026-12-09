@@ -105,6 +105,7 @@ export interface SiteInfo {
     anpr_camera_id: string;
     thermal_camera_id: string;
     wim_sensor_id: string;
+    visible_camera_id?: string;
   };
   road_context?: {
     context_type?: RoadContextType;
@@ -112,6 +113,14 @@ export interface SiteInfo {
     lane_count?: number;
     approach_gradient_pct?: number;
   };
+  body_zones?: string[];
+  homography_calibration?: {
+    calibration_id?: string;
+    calibrated?: boolean;
+    visible_resolution?: [number, number];
+    thermal_resolution?: [number, number];
+    matrix_3x3?: number[][];
+  } | null;
   total_passes: number;
   unflagged_passes?: number;
   flagged_passes?: number;

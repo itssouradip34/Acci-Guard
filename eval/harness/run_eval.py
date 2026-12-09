@@ -107,8 +107,8 @@ def run_evaluation(sample_count: int = 120) -> Dict[str, Any]:
             else:
                 load_counts["tn"] += 1
 
-        if "thermal" in sig_map:
-            pred_therm = sig_map["thermal"].finding in (
+        if "thermal_wheel" in sig_map:
+            pred_therm = sig_map["thermal_wheel"].finding in (
                 "brake_thermal_warning",
                 "brake_overheat_critical",
                 "brake_thermal_critical_asymmetry",

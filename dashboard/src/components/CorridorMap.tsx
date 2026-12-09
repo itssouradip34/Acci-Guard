@@ -78,9 +78,10 @@ export function CorridorMap({ sites }: CorridorMapProps) {
               <tr>
                 <th>Site ID</th>
                 <th>Approach / Protected Segment</th>
-                <th>ANPR Camera</th>
+                <th>ANPR / Visible</th>
                 <th>Thermal IR</th>
                 <th>WIM Sensor</th>
+                <th>Body Zones &amp; Homography</th>
                 <th>Passes</th>
                 <th>High Risk</th>
                 <th>Pending</th>
@@ -94,9 +95,19 @@ export function CorridorMap({ sites }: CorridorMapProps) {
                     <strong>{s.name}</strong>
                     <div style={{ fontSize: "12px", color: "#475569" }}>{s.corridor}</div>
                   </td>
-                  <td className="mono">{s.sensors.anpr_camera_id}</td>
+                  <td className="mono">
+                    {s.sensors.anpr_camera_id}
+                    {s.sensors.visible_camera_id ? ` / ${s.sensors.visible_camera_id}` : ""}
+                  </td>
                   <td className="mono">{s.sensors.thermal_camera_id}</td>
                   <td className="mono">{s.sensors.wim_sensor_id}</td>
+                  <td style={{ fontSize: "11px" }} className="mono">
+                    <div>{(s.body_zones || []).join(", ")}</div>
+                    <div style={{ color: "#64748b" }}>
+                      H: {s.homography_calibration?.calibration_id || "default"} (
+                      {s.homography_calibration?.calibrated ? "calibrated" : "uncalibrated"})
+                    </div>
+                  </td>
                   <td className="mono">{s.total_passes}</td>
                   <td>
                     <span className="badge badge-high">{s.high_risk_count}</span>

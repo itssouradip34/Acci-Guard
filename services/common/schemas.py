@@ -16,7 +16,10 @@ def utc_now() -> datetime:
 ModuleName = Literal[
     "anpr",
     "load",
-    "thermal",
+    "thermal_wheel",
+    "thermal_body",
+    "visual_wheel",
+    "visual_body",
     "wheel_vision",
     "body_condition",
     "smoke_flag",
@@ -42,6 +45,10 @@ class Site(BaseModel):
     active_phase: int = 1
     sensor_inventory: Dict[str, str] = Field(default_factory=dict)
     road_context: RoadContext = Field(default_factory=RoadContext)
+    body_zones: List[str] = Field(
+        default_factory=lambda: ["engine_area", "cargo_area", "tyres", "brake_hub", "exhaust"]
+    )
+    homography_calibration: Optional[Dict[str, Any]] = None
     created_at: datetime = Field(default_factory=utc_now)
 
 

@@ -43,6 +43,10 @@ class SiteRecord(Base):
     active_phase: Mapped[int] = mapped_column(Integer, default=1)
     sensor_inventory_json: Mapped[str] = mapped_column(Text, default="{}")
     road_context_json: Mapped[str] = mapped_column(Text, default="{}")
+    body_zones_json: Mapped[str] = mapped_column(
+        Text, default='["engine_area", "cargo_area", "tyres", "brake_hub", "exhaust"]'
+    )
+    homography_matrix_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     sensor_key_hashes_json: Mapped[str] = mapped_column(Text, default="[]")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)

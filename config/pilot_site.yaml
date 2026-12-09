@@ -1,4 +1,4 @@
-# KRSIP Pilot Site Configuration (Phase 1)
+# KRSIP Pilot Site Configuration (Phase 1 + Split Thermal/Visual Screening)
 # All thresholds are configurable here; services must never hardcode thresholds.
 
 site:
@@ -10,17 +10,35 @@ site:
   protected_segment: "Vidyasagar Setu Main Span"
   active_phase: 1
   road_context:
+    context_type: "bridge"
     bridge_or_flyover_type: "cable_stayed_bridge_approach"
     speed_limit_kmh: 40
     lane_count: 3
     approach_gradient_pct: 3.5
     heavy_vehicle_restriction_hours: "06:00-22:00 restricted (exemptions per Kolkata Police notification)"
     notes: "Upstream screening point prior to Vidyasagar Setu toll plaza and central median."
+  body_zones:
+    - "engine_area"
+    - "cargo_area"
+    - "tyres"
+    - "brake_hub"
+    - "exhaust"
+  homography_calibration:
+    calibration_id: "vidyasagar-east-synthetic-h1"
+    calibrated: false
+    visible_resolution: [640, 480]
+    thermal_resolution: [384, 288]
+    matrix_3x3:
+      - [0.60, 0.00, 0.00]
+      - [0.00, 0.60, 0.00]
+      - [0.00, 0.00, 1.00]
+    notes: "Synthetic nominal 640x480 -> 384x288 scale transform; replace with field chessboard calibration."
 
 sensors:
   anpr_camera_id: "CAM-VS-ANPR-01"
   thermal_camera_id: "CAM-VS-IR-01"
   wim_sensor_id: "WIM-VS-LANE1-01"
+  visible_camera_id: "CAM-VS-VIS-01"
 
 thresholds:
   anpr:
@@ -46,12 +64,14 @@ thresholds:
     wim_base_confidence: 0.92
 
   thermal:
-    # Surface brake/hub temps adjusted for ambient temperature.
+    # Surface brake/hub temps adjusted for ambient temperature, L-R asymmetry, and vehicle mean.
     default_ambient_temp_c: 30.0
     warning_above_ambient_c: 55.0
     critical_above_ambient_c: 85.0
     warning_lr_delta_c: 20.0
     critical_lr_delta_c: 35.0
+    warning_vs_vehicle_avg_c: 28.0
+    critical_vs_vehicle_avg_c: 55.0
     recent_braking_dampening_factor: 0.80
 
   smoke:
@@ -74,22 +94,29 @@ thresholds:
     patchcore_anomaly_threshold: 0.55
 
   risk_engine:
-    ruleset_version: "phase1-rules-v1.1"
+    ruleset_version: "krsip-rules-v3.1"
+    calibrated: false
     weights:
-      thermal: 0.30
-      load: 0.30
+      thermal_wheel: 0.20
+      thermal_body: 0.15
+      visual_wheel: 0.10
+      visual_body: 0.10
+      load: 0.25
       anpr_records: 0.20
       smoke_flag: 0.10
       acoustic: 0.10
-    # Missing expected pilot signals lower overall confidence; optional modules do not penalise when absent.
+    # Missing expected signals lower overall confidence; optional modules do not penalise when absent.
     expected_pilot_modules:
       - "anpr"
       - "load"
-      - "thermal"
+      - "thermal_wheel"
+      - "thermal_body"
+      - "visual_wheel"
+      - "visual_body"
     optional_modules:
       - "smoke_flag"
       - "acoustic"
-    missing_signal_confidence_penalty: 0.22
+    missing_signal_confidence_penalty: 0.12
     risk_levels:
       medium_min_score: 0.35
       high_min_score: 0.65

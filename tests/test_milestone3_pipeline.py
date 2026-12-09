@@ -256,7 +256,7 @@ def test_scheduler_distributed_lock_enforces_single_instance(tmp_path, monkeypat
 def test_risk_engine_per_context_thresholds_version_and_reason_codes() -> None:
     site_cfg = load_pilot_site_config()
     catalog = load_risk_rules_catalog()
-    assert catalog.ruleset_version == "krsip-rules-v3.0"
+    assert catalog.ruleset_version == "krsip-rules-v3.1"
     engine = RiskAssessmentEngine(site_config=site_cfg)
 
     def _complete_signals(site_id: str, score: float) -> List[ModuleSignal]:
@@ -284,9 +284,36 @@ def test_risk_engine_per_context_thresholds_version_and_reason_codes() -> None:
             ModuleSignal(
                 pass_id="PASS-CTX",
                 site_id=site_id,
-                sensor_id="S-THM",
-                module="thermal",
-                finding="stub_thermal",
+                sensor_id="S-THM-W",
+                module="thermal_wheel",
+                finding="stub_thermal_wheel",
+                score=score,
+                confidence=0.90,
+            ),
+            ModuleSignal(
+                pass_id="PASS-CTX",
+                site_id=site_id,
+                sensor_id="S-THM-B",
+                module="thermal_body",
+                finding="stub_thermal_body",
+                score=score,
+                confidence=0.90,
+            ),
+            ModuleSignal(
+                pass_id="PASS-CTX",
+                site_id=site_id,
+                sensor_id="S-VIS-W",
+                module="visual_wheel",
+                finding="stub_visual_wheel",
+                score=score,
+                confidence=0.90,
+            ),
+            ModuleSignal(
+                pass_id="PASS-CTX",
+                site_id=site_id,
+                sensor_id="S-VIS-B",
+                module="visual_body",
+                finding="stub_visual_body",
                 score=score,
                 confidence=0.90,
             ),
@@ -325,7 +352,7 @@ def test_risk_engine_per_context_thresholds_version_and_reason_codes() -> None:
     assert ev_044_bend.risk_level == "medium"
 
     for ev in (ev_straight, ev_normal_bend, ev_sharp_bend, ev_bridge, ev_044_straight):
-        assert ev.ruleset_version == "krsip-rules-v3.0"
+        assert ev.ruleset_version == "krsip-rules-v3.1"
         assert ev.reason_codes
         assert any(rc.startswith("CONTEXT_") for rc in ev.reason_codes)
         assert ev.applied_thresholds["road_context_type"] == ev.road_context_type
@@ -343,7 +370,7 @@ def test_missing_modules_reduce_confidence_listed_and_not_counted_as_normal(tmp_
         pass_id="PASS-MISS-COMP",
         site_id="site-nh16-straight",
         sensor_id="CAM-IR-01",
-        module="thermal",
+        module="thermal_wheel",
         finding="brake_overheat_critical",
         score=0.90,
         confidence=0.92,
@@ -354,11 +381,17 @@ def test_missing_modules_reduce_confidence_listed_and_not_counted_as_normal(tmp_
         site_id="site-nh16-straight",
         signals=[thermal_sig],
     )
-    # Missing anpr and load MUST NOT dilute 0.90 to (0.90*0.3)/(0.8) = 0.3375!
+    # Missing other modules MUST NOT dilute 0.90
     assert incomplete_ev.risk_score >= 0.90
     assert incomplete_ev.risk_level == "high"
-    assert set(incomplete_ev.missing_modules) == {"anpr", "load"}
-    assert incomplete_ev.overall_confidence == pytest.approx(0.92 - 2 * 0.22, abs=1e-3)
+    assert set(incomplete_ev.missing_modules) == {
+        "anpr",
+        "load",
+        "thermal_body",
+        "visual_wheel",
+        "visual_body",
+    }
+    assert incomplete_ev.overall_confidence == pytest.approx(0.92 - 5 * 0.12, abs=1e-3)
     assert "MISSING_MODULES_PENALTY" in incomplete_ev.reason_codes
     assert "MISSING_MODULE_ANPR" in incomplete_ev.reason_codes
     assert "MISSING_MODULE_LOAD" in incomplete_ev.reason_codes
@@ -372,7 +405,7 @@ def test_missing_modules_reduce_confidence_listed_and_not_counted_as_normal(tmp_
                 "pass_id": "PASS-MISS-DB-01",
                 "site_id": "site-flyover-sharp",
                 "sensor_id": "CAM-AJC-IR-01",
-                "module": "thermal",
+                "module": "thermal_wheel",
                 "finding": "brake_overheat_critical",
                 "score": 0.88,
                 "confidence": 0.90,
@@ -383,7 +416,13 @@ def test_missing_modules_reduce_confidence_listed_and_not_counted_as_normal(tmp_
         with db_mod.SessionLocal() as db:
             row = db.query(db_mod.RiskEventRecord).filter_by(pass_id="PASS-MISS-DB-01").one()
             assert row.road_context_type == "sharp_bend"
-            assert set(json.loads(row.missing_modules_json)) == {"anpr", "load"}
+            assert set(json.loads(row.missing_modules_json)) == {
+                "anpr",
+                "load",
+                "thermal_body",
+                "visual_wheel",
+                "visual_body",
+            }
             assert "MISSING_MODULES_PENALTY" in json.loads(row.reason_codes_json)
 
 
@@ -467,7 +506,7 @@ def test_scripted_replay_four_sites_exact_flagged_set(tmp_path, monkeypatch) -> 
                 "PASS-S4-BRIDGE",
             }
             assert all(r.is_synthetic is True for r in flagged_rows)
-            assert all(r.ruleset_version == "krsip-rules-v3.0" for r in flagged_rows)
+            assert all(r.ruleset_version == "krsip-rules-v3.1" for r in flagged_rows)
 
 
 def test_production_startup_guard_refuses_demo_users_and_checks_plate_decision(monkeypatch) -> None:

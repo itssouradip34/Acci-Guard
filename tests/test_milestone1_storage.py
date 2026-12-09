@@ -189,9 +189,36 @@ def test_flagged_only_persistence_no_plaintext_plates_and_counters(tmp_path, mon
                 "pass_id": "PASS-LOW-001",
                 "site_id": "vidyasagar-setu-approach-east",
                 "sensor_id": "CAM-VS-IR-01",
-                "module": "thermal",
-                "finding": "thermal_normal",
+                "module": "thermal_wheel",
+                "finding": "thermal_wheel_normal",
                 "score": 0.06,
+                "confidence": 0.90,
+            },
+            {
+                "pass_id": "PASS-LOW-001",
+                "site_id": "vidyasagar-setu-approach-east",
+                "sensor_id": "CAM-VS-IR-01",
+                "module": "thermal_body",
+                "finding": "thermal_body_normal",
+                "score": 0.05,
+                "confidence": 0.90,
+            },
+            {
+                "pass_id": "PASS-LOW-001",
+                "site_id": "vidyasagar-setu-approach-east",
+                "sensor_id": "CAM-VS-VIS-01",
+                "module": "visual_wheel",
+                "finding": "stub_visual_wheel_clear",
+                "score": 0.04,
+                "confidence": 0.90,
+            },
+            {
+                "pass_id": "PASS-LOW-001",
+                "site_id": "vidyasagar-setu-approach-east",
+                "sensor_id": "CAM-VS-VIS-01",
+                "module": "visual_body",
+                "finding": "stub_visual_body_clear",
+                "score": 0.04,
                 "confidence": 0.90,
             },
         ]
@@ -203,7 +230,7 @@ def test_flagged_only_persistence_no_plaintext_plates_and_counters(tmp_path, mon
             assert data["persisted"] is False
             statuses.append(data["pass_status"])
 
-        assert statuses == ["staged", "staged", "completed_unflagged"]
+        assert statuses == ["staged", "staged", "staged", "staged", "staged", "completed_unflagged"]
 
         with db_mod.SessionLocal() as db:
             assert db.query(db_mod.RiskEventRecord).count() == 0
@@ -229,7 +256,7 @@ def test_flagged_only_persistence_no_plaintext_plates_and_counters(tmp_path, mon
                 "captured_at": "2026-12-09T06:00:00Z",
                 "site_id": "vidyasagar-setu-approach-east",
                 "sensor_id": "CAM-VS-IR-01",
-                "module": "thermal",
+                "module": "thermal_wheel",
                 "finding": "brake_overheat_critical",
                 "score": 0.92,
                 "confidence": 0.89,
@@ -241,12 +268,12 @@ def test_flagged_only_persistence_no_plaintext_plates_and_counters(tmp_path, mon
         assert flagged_resp.status_code == 201
         flagged_data = flagged_resp.json()
         assert flagged_data["persisted"] is True
-        assert flagged_data["risk_event"]["ruleset_version"] == "phase1-rules-v1.1"
+        assert flagged_data["risk_event"]["ruleset_version"] == "krsip-rules-v3.1"
         assert "risk_engine" in flagged_data["risk_event"]["applied_thresholds"]
 
         with db_mod.SessionLocal() as db:
             ev = db.query(db_mod.RiskEventRecord).one()
-            assert ev.ruleset_version == "phase1-rules-v1.1"
+            assert ev.ruleset_version == "krsip-rules-v3.1"
             sig_row = db.query(db_mod.SignalRecord).one()
             assert sig_row.captured_at is not None
             assert sig_row.received_at is not None
@@ -310,7 +337,7 @@ def test_no_plaintext_plate_in_postgres_redis_minio_or_logs_after_flagged_event(
                     "pass_id": "PASS-LEAK-01",
                     "site_id": "vidyasagar-setu-approach-east",
                     "sensor_id": "CAM-VS-IR-01",
-                    "module": "thermal",
+                    "module": "thermal_wheel",
                     "finding": "brake_overheat_critical",
                     "score": 0.93,
                     "confidence": 0.91,
@@ -495,7 +522,7 @@ def test_per_site_hashed_sensor_keys(tmp_path, monkeypatch) -> None:
                 "pass_id": "PASS-KEY-01",
                 "site_id": "vidyasagar-setu-approach-east",
                 "sensor_id": "CAM-VS-IR-01",
-                "module": "thermal",
+                "module": "thermal_wheel",
                 "finding": "brake_overheat_critical",
                 "score": 0.90,
                 "confidence": 0.90,
@@ -510,7 +537,7 @@ def test_per_site_hashed_sensor_keys(tmp_path, monkeypatch) -> None:
                 "pass_id": "PASS-KEY-01",
                 "site_id": "vidyasagar-setu-approach-east",
                 "sensor_id": "CAM-VS-IR-01",
-                "module": "thermal",
+                "module": "thermal_wheel",
                 "finding": "brake_overheat_critical",
                 "score": 0.90,
                 "confidence": 0.90,
@@ -578,7 +605,7 @@ def test_purge_requires_admin_and_removes_expired_evidence_preserving_audit_logs
                 "pass_id": "PASS-PURGE-01",
                 "site_id": "vidyasagar-setu-approach-east",
                 "sensor_id": "CAM-VS-IR-01",
-                "module": "thermal",
+                "module": "thermal_wheel",
                 "finding": "brake_overheat_critical",
                 "score": 0.91,
                 "confidence": 0.90,
@@ -601,7 +628,7 @@ def test_purge_requires_admin_and_removes_expired_evidence_preserving_audit_logs
                     event_id=event_id,
                     signal_id=None,
                     site_id="vidyasagar-setu-approach-east",
-                    module="thermal",
+                    module="thermal_wheel",
                     media_type="thermal_frame",
                     bucket=expired_obj.bucket,
                     object_key=expired_obj.object_key,
@@ -617,7 +644,7 @@ def test_purge_requires_admin_and_removes_expired_evidence_preserving_audit_logs
                     event_id=event_id,
                     signal_id=None,
                     site_id="vidyasagar-setu-approach-east",
-                    module="thermal",
+                    module="thermal_wheel",
                     media_type="thermal_frame",
                     bucket=active_obj.bucket,
                     object_key=active_obj.object_key,
@@ -821,7 +848,10 @@ def test_live_postgres_redis_minio_integration(caplog) -> None:
             # Complete as unflagged -> removed from Redis, 0 DB risk_events
             for mod, sensor, finding in [
                 ("load", "WIM-VS-LANE1-01", "within_permitted_gvw"),
-                ("thermal", "CAM-VS-IR-01", "thermal_normal"),
+                ("thermal_wheel", "CAM-VS-IR-01", "thermal_wheel_normal"),
+                ("thermal_body", "CAM-VS-IR-01", "thermal_body_normal"),
+                ("visual_wheel", "CAM-VS-VIS-01", "stub_visual_wheel_clear"),
+                ("visual_body", "CAM-VS-VIS-01", "stub_visual_body_clear"),
             ]:
                 r = client.post(
                     "/signals",

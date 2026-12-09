@@ -283,8 +283,35 @@ def test_risk_engine_explicit_weights_optional_modules_and_recommendations() -> 
             pass_id="PASS-W1",
             site_id="vidyasagar-setu-approach-east",
             sensor_id="CAM-VS-IR-01",
-            module="thermal",
-            finding="thermal_normal",
+            module="thermal_wheel",
+            finding="thermal_wheel_normal",
+            score=0.0,
+            confidence=0.90,
+        ),
+        ModuleSignal(
+            pass_id="PASS-W1",
+            site_id="vidyasagar-setu-approach-east",
+            sensor_id="CAM-VS-IR-01",
+            module="thermal_body",
+            finding="thermal_body_normal",
+            score=0.0,
+            confidence=0.90,
+        ),
+        ModuleSignal(
+            pass_id="PASS-W1",
+            site_id="vidyasagar-setu-approach-east",
+            sensor_id="CAM-VS-VIS-01",
+            module="visual_wheel",
+            finding="stub_visual_wheel_clear",
+            score=0.0,
+            confidence=0.90,
+        ),
+        ModuleSignal(
+            pass_id="PASS-W1",
+            site_id="vidyasagar-setu-approach-east",
+            sensor_id="CAM-VS-VIS-01",
+            module="visual_body",
+            finding="stub_visual_body_clear",
             score=0.0,
             confidence=0.90,
         ),
@@ -299,7 +326,14 @@ def test_risk_engine_explicit_weights_optional_modules_and_recommendations() -> 
     assert ev_no_opt.missing_modules == []
     assert ev_no_opt.overall_confidence == 0.90
     weights_by_mod = {s.module: s.weight for s in ev_no_opt.signals}
-    assert weights_by_mod == {"anpr": 0.20, "load": 0.30, "thermal": 0.30}
+    assert weights_by_mod == {
+        "anpr": 0.20,
+        "load": 0.25,
+        "thermal_wheel": 0.20,
+        "thermal_body": 0.15,
+        "visual_wheel": 0.10,
+        "visual_body": 0.10,
+    }
 
     # Enabled optional modules use explicit 0.10 weights and extend recommendation text
     with_optional = pilot_signals + [
@@ -539,8 +573,8 @@ def test_older_config_missing_new_weights_uses_defaults() -> None:
                 pass_id="PASS-LEGACY-CFG",
                 site_id="vidyasagar-setu-approach-east",
                 sensor_id="CAM-VS-IR-01",
-                module="thermal",
-                finding="thermal_normal",
+                module="thermal_wheel",
+                finding="thermal_wheel_normal",
                 score=0.0,
                 confidence=0.9,
             )
