@@ -74,6 +74,7 @@ RoadContextType = Literal["straight", "normal_bend", "sharp_bend", "bridge"]
 
 
 class RoadContextThresholdProfile(BaseModel):
+    calibrated: bool = False
     medium_min_score: float = 0.35
     high_min_score: float = 0.65
     severe_single_module_score: float = 0.80
@@ -82,6 +83,7 @@ class RoadContextThresholdProfile(BaseModel):
 
 class SiteRuleOverride(BaseModel):
     ruleset_version: Optional[str] = None
+    calibrated: Optional[bool] = None
     road_context: Optional[RoadContextType] = None
     expected_modules: Optional[List[str]] = None
     weights: Optional[Dict[str, float]] = None
@@ -121,6 +123,7 @@ def _default_road_context_profiles() -> Dict[RoadContextType, RoadContextThresho
 
 class RiskEngineThresholds(BaseModel):
     ruleset_version: str = "phase1-rules-v1.1"
+    calibrated: bool = False
     weights: Dict[str, float] = Field(
         default_factory=lambda: {
             "thermal": 0.30,
@@ -231,6 +234,7 @@ class SiteDefinition(BaseModel):
 class RiskRulesCatalog(BaseModel):
     config_version: str = "3.0.0"
     ruleset_version: str = "krsip-rules-v3.0"
+    calibrated: bool = False
     road_context_profiles: Dict[RoadContextType, RoadContextThresholdProfile] = Field(
         default_factory=_default_road_context_profiles
     )
@@ -351,6 +355,13 @@ class AppSettings(BaseSettings):
     ingest_rate_limit_per_site: int = 60
     ingest_rate_limit_window_seconds: int = 60
 
+    # Milestone 4 subprocess decode bounds & reliable queue limits
+    ingest_decode_timeout_seconds: float = 5.0
+    ingest_decode_memory_mb: int = 512
+    queue_visibility_timeout_seconds: float = 30.0
+    queue_max_job_bytes: int = 15 * 1024 * 1024
+    queue_enforce_redis_noeviction: bool = True
+
     worker_mode: Literal["stub", "disabled"] = "stub"
     auth_mode: Literal["demo_pilot", "oidc_external"] = "demo_pilot"
     allow_demo_users: Optional[bool] = None
@@ -419,6 +430,7 @@ def load_pilot_site_config(path: str | Path | None = None) -> PilotSiteConfig:
         cfg = PilotSiteConfig()
 
     catalog = load_risk_rules_catalog()
+    cfg.thresholds.risk_engine.calibrated = catalog.calibrated
     if catalog.road_context_profiles:
         merged_profiles = dict(cfg.thresholds.risk_engine.road_context_profiles)
         merged_profiles.update(catalog.road_context_profiles)

@@ -10,14 +10,16 @@ Security invariants:
 """
 
 import hashlib
-import io
+import json
+import os
 import struct
+import subprocess
+import sys
 import uuid
 from dataclasses import dataclass
 from typing import Dict, Literal, Optional, Tuple
 
 from fastapi import HTTPException, status
-from PIL import BmpImagePlugin, JpegImagePlugin, PngImagePlugin, TiffImagePlugin, WebPImagePlugin
 
 from services.common.config import AppSettings, get_settings
 
@@ -459,28 +461,63 @@ def _read_video_header_bounds(raw_bytes: bytes, ext: str, cfg: AppSettings) -> T
     return width, height, round(duration_sec, 4)
 
 
-def _verify_image_pixels_in_memory(raw_bytes: bytes, safe_ext: str) -> None:
-    """Safely verify image bitstream via the exact Pillow plugin class (no cv2 SEH or ultralytics patch)."""
-    plugin_map = {
-        "jpg": JpegImagePlugin.JpegImageFile,
-        "png": PngImagePlugin.PngImageFile,
-        "bmp": BmpImagePlugin.BmpImageFile,
-        "webp": WebPImagePlugin.WebPImageFile,
-        "tiff": TiffImagePlugin.TiffImageFile,
-    }
-    cls = plugin_map.get(safe_ext)
-    if cls is None:
+def _verify_image_pixels_in_memory(
+    raw_bytes: bytes,
+    safe_ext: str,
+    cfg: Optional[AppSettings] = None,
+) -> None:
+    """Decode untrusted image bytes inside an isolated subprocess with time and memory limits."""
+    settings = cfg or get_settings()
+    if safe_ext not in ("jpg", "png", "bmp", "webp", "tiff"):
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
             detail=f"Unsupported image codec '{safe_ext}'.",
         )
+    timeout_s = max(0.2, float(settings.ingest_decode_timeout_seconds))
+    mem_mb = max(32, int(settings.ingest_decode_memory_mb))
+    max_pixels = int(settings.ingest_max_image_pixels)
     try:
-        with cls(io.BytesIO(raw_bytes)) as img:
-            img.load()
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "services.worker._media_decode_worker",
+                safe_ext,
+                str(mem_mb),
+                str(max_pixels),
+            ],
+            input=raw_bytes,
+            capture_output=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Untrusted media decode exceeded subprocess timeout ({timeout_s:.1f}s).",
+        ) from exc
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-            detail=f"Image payload failed in-memory integrity decode: {exc}",
+            detail=f"Subprocess media decode failed: {exc}",
+        ) from exc
+
+    if proc.returncode != 0:
+        err_detail = proc.stderr.decode("utf-8", errors="replace").strip() or f"exit_code={proc.returncode}"
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=f"Image payload failed isolated decode ({err_detail[:220]}).",
+        )
+    try:
+        meta = json.loads(proc.stdout.decode("utf-8"))
+        if int(meta["width"]) * int(meta["height"]) > max_pixels:
+            raise ValueError("Decoded pixel budget exceeded.")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=f"Invalid decoder worker output: {exc}",
         ) from exc
 
 
@@ -537,7 +574,7 @@ def inspect_and_sanitize_upload(
         canonical_mime, safe_ext = sniffed
         # Header-only dimension/pixel check BEFORE decoding pixels
         width, height = _read_image_header_dimensions(raw_bytes, safe_ext, cfg)
-        _verify_image_pixels_in_memory(raw_bytes, safe_ext)
+        _verify_image_pixels_in_memory(raw_bytes, safe_ext, cfg)
     elif media_kind == "thermal_frame":
         sniffed = _sniff_image_format(raw_bytes)
         if sniffed is None or sniffed[1] == "webp":
@@ -548,7 +585,7 @@ def inspect_and_sanitize_upload(
         canonical_mime, safe_ext = sniffed
         # Header-only dimension/pixel check BEFORE decoding pixels
         width, height = _read_image_header_dimensions(raw_bytes, safe_ext, cfg)
-        _verify_image_pixels_in_memory(raw_bytes, safe_ext)
+        _verify_image_pixels_in_memory(raw_bytes, safe_ext, cfg)
     elif media_kind == "video":
         sniffed = _sniff_video_format(raw_bytes)
         if sniffed is None:

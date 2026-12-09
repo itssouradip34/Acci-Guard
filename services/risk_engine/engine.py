@@ -103,9 +103,16 @@ class RiskAssessmentEngine:
             if (site_ov is not None and site_ov.ruleset_version)
             else self.cfg.ruleset_version
         )
+        if site_ov is not None and site_ov.calibrated is not None:
+            calibrated = site_ov.calibrated
+        elif ctx_profile is not None:
+            calibrated = ctx_profile.calibrated
+        else:
+            calibrated = self.cfg.calibrated
 
         return {
             "ruleset_version": ruleset_version,
+            "calibrated": bool(calibrated),
             "context_type": context_type,
             "medium_min_score": float(medium_min),
             "high_min_score": float(high_min),
@@ -148,6 +155,7 @@ class RiskAssessmentEngine:
         expected: List[str] = resolved["expected_modules"]
         active_context: RoadContextType = resolved["context_type"]
         ruleset_version: str = resolved["ruleset_version"]
+        calibrated: bool = bool(resolved.get("calibrated", False))
 
         weighted_risk_sum = 0.0
         active_weight_sum = 0.0
@@ -251,6 +259,7 @@ class RiskAssessmentEngine:
 
         applied_thresholds = {
             "ruleset_version": ruleset_version,
+            "calibrated": calibrated,
             "site_id": site_id,
             "road_context_type": active_context,
             "risk_engine": {
@@ -294,11 +303,12 @@ class RiskAssessmentEngine:
             reason_codes=deduped_reasons,
             recommended_action=recommended_action,
             ruleset_version=ruleset_version,
+            calibrated=calibrated,
             road_context_type=active_context,
             applied_thresholds=applied_thresholds,
             is_synthetic=is_synthetic,
             requires_human_review=True,
-            status="pending",
+            status="flagged",
         )
 
     def _classify_risk_level(

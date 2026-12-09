@@ -75,7 +75,7 @@ class RiskEventRecord(Base):
     risk_score: Mapped[float] = mapped_column(Float, index=True)
     overall_confidence: Mapped[float] = mapped_column(Float)
     requires_human_review: Mapped[bool] = mapped_column(Boolean, default=True)
-    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    status: Mapped[str] = mapped_column(String(16), default="flagged", index=True)
     recommended_action: Mapped[str] = mapped_column(Text)
     ruleset_version: Mapped[str] = mapped_column(String(64), default="phase1-rules-v1.1")
     road_context_type: Mapped[str] = mapped_column(String(32), default="bridge")
@@ -185,6 +185,28 @@ class SitePassCounterRecord(Base):
     low_count: Mapped[int] = mapped_column(Integer, default=0)
     medium_count: Mapped[int] = mapped_column(Integer, default=0)
     high_count: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
+
+
+class SiteHourlyCounterRecord(Base):
+    """Aggregate pass counters & score distribution per site and UTC hour (no plates, no media)."""
+
+    __tablename__ = "site_hourly_counters"
+
+    site_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("sites.site_id"), primary_key=True
+    )
+    bucket_hour: Mapped[str] = mapped_column(String(24), primary_key=True)
+    total_screened: Mapped[int] = mapped_column(Integer, default=0)
+    flagged_count: Mapped[int] = mapped_column(Integer, default=0)
+    unflagged_count: Mapped[int] = mapped_column(Integer, default=0)
+    score_00_02_count: Mapped[int] = mapped_column(Integer, default=0)
+    score_02_04_count: Mapped[int] = mapped_column(Integer, default=0)
+    score_04_06_count: Mapped[int] = mapped_column(Integer, default=0)
+    score_06_08_count: Mapped[int] = mapped_column(Integer, default=0)
+    score_08_10_count: Mapped[int] = mapped_column(Integer, default=0)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
     )

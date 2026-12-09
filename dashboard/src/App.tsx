@@ -17,19 +17,24 @@ import {
   fetchAlerts,
   fetchAuditLogs,
   fetchEvalSummary,
+  fetchPassCounterAnalytics,
   fetchSites,
   formatAlertStatusLabel,
   login,
-  simulatePilotPass,
+  simulateFourSiteTraffic,
   submitOfficerAction,
 } from "./api";
+import { AnalyticsCharts } from "./components/AnalyticsCharts";
 import { CorridorMap } from "./components/CorridorMap";
+import { EvidenceViewer } from "./components/EvidenceViewer";
 import { LiveCameraTest } from "./components/LiveCameraTest";
 import type {
   AuditLogEntry,
   AuthenticatedUser,
   EvalSummary,
   OfficerAction,
+  OfficerDecision,
+  PassCounterAnalytics,
   RiskEvent,
   SiteInfo,
 } from "./types";
@@ -52,7 +57,19 @@ function riskBadgeClass(level: string): string {
 function statusBadgeClass(status: string): string {
   if (status === "confirmed") return "badge badge-confirmed";
   if (status === "dismissed") return "badge badge-dismissed";
+  if (status === "flagged") return "badge badge-flagged";
   return "badge badge-pending";
+}
+
+function isStubEvent(ev: RiskEvent): boolean {
+  return ev.signals.some(
+    (s) => s.model_version === "stub" || s.metadata?.stub === true
+  );
+}
+
+function isUncalibratedEvent(ev: RiskEvent): boolean {
+  const thCal = (ev.applied_thresholds as { calibrated?: boolean })?.calibrated;
+  return ev.calibrated === false || thCal === false || thCal === undefined;
 }
 
 export function App() {
@@ -77,7 +94,9 @@ export function App() {
 
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [riskFilter, setRiskFilter] = useState<string>("all");
+  const [siteFilter, setSiteFilter] = useState<string>("all");
   const [sites, setSites] = useState<SiteInfo[]>([]);
+  const [analytics, setAnalytics] = useState<PassCounterAnalytics | null>(null);
   const [evalSummary, setEvalSummary] = useState<EvalSummary | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
 
@@ -99,14 +118,16 @@ export function App() {
     if (!token) return;
     try {
       setBannerError("");
-      const [alertList, siteList, summary] = await Promise.all([
-        fetchAlerts(token, { status: statusFilter, risk_level: riskFilter }),
+      const [alertList, siteList, summary, counterAnalytics] = await Promise.all([
+        fetchAlerts(token, { status: statusFilter, risk_level: riskFilter, site_id: siteFilter }),
         fetchSites(token),
         fetchEvalSummary(token),
+        fetchPassCounterAnalytics(token),
       ]);
       setAlerts(alertList);
       setSites(siteList);
       setEvalSummary(summary);
+      setAnalytics(counterAnalytics);
       if (user && (user.role === "supervisor" || user.role === "auditor")) {
         const logs = await fetchAuditLogs(token);
         setAuditLogs(logs);
@@ -129,7 +150,7 @@ export function App() {
         setBannerError(msg);
       }
     }
-  }, [token, statusFilter, riskFilter, user, handleLogout]);
+  }, [token, statusFilter, riskFilter, siteFilter, user, handleLogout]);
 
   useEffect(() => {
     void loadWorkspaceData();
@@ -167,7 +188,7 @@ export function App() {
     }
   };
 
-  const handleDecision = async (decision: "confirmed" | "dismissed" | "note_only") => {
+  const handleDecision = async (decision: OfficerDecision) => {
     if (!token || !selectedDetail) return;
     setActionBusy(true);
     setBannerError("");
@@ -189,16 +210,15 @@ export function App() {
     }
   };
 
-  const handleSimulatePass = async () => {
+  const handleSimulateTraffic = async () => {
     if (!token) return;
     setActionBusy(true);
     setBannerError("");
     try {
-      const created = await simulatePilotPass(token);
+      await simulateFourSiteTraffic(token);
       await loadWorkspaceData();
-      setSelectedEventId(created.event_id);
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : "Simulation failed");
+      setBannerError(err instanceof Error ? err.message : "4-site simulation failed");
     } finally {
       setActionBusy(false);
     }
@@ -373,7 +393,7 @@ export function App() {
             className={`nav-tab ${activeTab === "map" ? "active" : ""}`}
             onClick={() => setActiveTab("map")}
           >
-            <MapPin size={15} /> Screening Sites Map
+            <MapPin size={15} /> Sites Map &amp; Pass Analytics
           </button>
           <button
             type="button"
@@ -388,11 +408,11 @@ export function App() {
           {canReviewAlerts && (
             <button
               type="button"
-              className="btn btn-secondary"
+              className="btn btn-primary"
               disabled={actionBusy}
-              onClick={handleSimulatePass}
+              onClick={handleSimulateTraffic}
             >
-              <PlusCircle size={14} /> Simulate Screening Pass
+              <PlusCircle size={14} /> Run 4-Site Simulator
             </button>
           )}
           <button type="button" className="btn btn-secondary" onClick={() => void loadWorkspaceData()}>
@@ -453,6 +473,24 @@ export function App() {
                 }}
               >
                 <select
+                  aria-label="Filter by screening site"
+                  value={siteFilter}
+                  onChange={(e) => setSiteFilter(e.target.value)}
+                  style={{
+                    gridColumn: "1 / -1",
+                    padding: "6px 8px",
+                    border: "1px solid #cbd5e1",
+                    borderRadius: "4px",
+                  }}
+                >
+                  <option value="all">All Screening Sites (4 Road Contexts)</option>
+                  {sites.map((s) => (
+                    <option key={s.site_id} value={s.site_id}>
+                      {s.site_id} ({(s.road_context?.context_type || "bridge").replace(/_/g, " ")})
+                    </option>
+                  ))}
+                </select>
+                <select
                   aria-label="Filter by risk level"
                   value={riskFilter}
                   onChange={(e) => setRiskFilter(e.target.value)}
@@ -470,7 +508,8 @@ export function App() {
                   style={{ padding: "6px 8px", border: "1px solid #cbd5e1", borderRadius: "4px" }}
                 >
                   <option value="all">All Statuses</option>
-                  <option value="pending">Pending Review</option>
+                  <option value="flagged">Flagged</option>
+                  <option value="pending_review">Pending Review</option>
                   <option value="confirmed">Confirmed</option>
                   <option value="dismissed">Dismissed</option>
                 </select>
@@ -501,13 +540,22 @@ export function App() {
                         color: "#475569",
                       }}
                     >
-                      <span>{item.vehicle.category.replace(/_/g, " ")}</span>
+                      <span className="mono">
+                        {item.site_id} · {item.road_context_type.replace(/_/g, " ")}
+                      </span>
                       <span className={statusBadgeClass(item.status)}>
                         {formatAlertStatusLabel(item.status)}
                       </span>
                     </div>
+                    <div style={{ display: "flex", gap: "4px", flexWrap: "wrap", marginTop: "6px" }}>
+                      {isStubEvent(item) && <span className="badge badge-pending">Stub</span>}
+                      {item.is_synthetic && <span className="badge badge-pending">Synthetic</span>}
+                      {isUncalibratedEvent(item) && (
+                        <span className="badge badge-medium">Uncalibrated Rules</span>
+                      )}
+                    </div>
                     <div style={{ marginTop: "6px", fontSize: "11px", color: "#64748b" }} className="mono">
-                      Pass {item.pass_id} · Conf {(item.overall_confidence * 100).toFixed(0)}%
+                      Pass {item.pass_id} · Conf {(item.overall_confidence * 100).toFixed(0)}% · {item.ruleset_version}
                       {item.missing_modules.length > 0
                         ? ` · Missing: ${item.missing_modules.join(", ")}`
                         : ""}
@@ -552,8 +600,26 @@ export function App() {
                           {formatAlertStatusLabel(detailAlert.status)}
                         </span>
                       </div>
-                      <div style={{ fontSize: "12px", color: "#475569", marginTop: "4px" }}>
-                        Category: <strong>{detailAlert.vehicle.category.replace(/_/g, " ")}</strong> · Plate
+                      <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginTop: "8px" }}>
+                        <span className="badge badge-confirmed">
+                          Road Context: {detailAlert.road_context_type.replace(/_/g, " ")}
+                        </span>
+                        <span className="badge badge-pending">
+                          Ruleset: {detailAlert.ruleset_version}
+                        </span>
+                        {isStubEvent(detailAlert) && (
+                          <span className="badge badge-medium">Stub Output</span>
+                        )}
+                        {detailAlert.is_synthetic && (
+                          <span className="badge badge-medium">Synthetic Data</span>
+                        )}
+                        {isUncalibratedEvent(detailAlert) && (
+                          <span className="badge badge-high">Uncalibrated Rules</span>
+                        )}
+                      </div>
+                      <div style={{ fontSize: "12px", color: "#475569", marginTop: "6px" }}>
+                        Site: <strong className="mono">{detailAlert.site_id}</strong> · Category:{" "}
+                        <strong>{detailAlert.vehicle.category.replace(/_/g, " ")}</strong> · Plate
                         Confidence:{" "}
                         <span className="mono">
                           {(detailAlert.vehicle.plate_confidence * 100).toFixed(0)}%
@@ -570,12 +636,87 @@ export function App() {
                     </div>
                   </div>
 
+                  {/* Review State Stepper: Flagged -> Pending Review -> Confirmed / Dismissed */}
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "8px",
+                      fontSize: "11px",
+                      background: "#f8fafc",
+                      border: "1px solid #e2e8f0",
+                      borderRadius: "4px",
+                      padding: "8px 12px",
+                    }}
+                  >
+                    <span style={{ fontWeight: 700, color: "#475569" }}>WORKFLOW:</span>
+                    <span className={`badge ${detailAlert.status === "flagged" ? "badge-flagged" : "badge-pending"}`}>
+                      1. Flagged
+                    </span>
+                    <span>→</span>
+                    <span
+                      className={`badge ${
+                        detailAlert.status === "pending_review" || detailAlert.status === "pending"
+                          ? "badge-confirmed"
+                          : "badge-pending"
+                      }`}
+                    >
+                      2. Pending Review
+                    </span>
+                    <span>→</span>
+                    <span
+                      className={`badge ${
+                        detailAlert.status === "confirmed"
+                          ? "badge-confirmed"
+                          : detailAlert.status === "dismissed"
+                          ? "badge-dismissed"
+                          : "badge-pending"
+                      }`}
+                    >
+                      3. Confirmed / Dismissed
+                    </span>
+                  </div>
+
                   <div className="oversight-banner">
                     <Shield size={16} />
                     <span>
                       Human Review Required (`requires_human_review = true`): {detailAlert.recommended_action}
                     </span>
                   </div>
+
+                  {detailAlert.reason_codes && detailAlert.reason_codes.length > 0 && (
+                    <div
+                      style={{
+                        border: "1px solid #e2e8f0",
+                        borderRadius: "4px",
+                        padding: "10px 12px",
+                        background: "#f8fafc",
+                      }}
+                    >
+                      <div style={{ fontSize: "11px", fontWeight: 700, color: "#475569", marginBottom: "6px" }}>
+                        REASON CODES &amp; APPLIED CONTEXT THRESHOLDS ({detailAlert.ruleset_version})
+                      </div>
+                      <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginBottom: "8px" }}>
+                        {detailAlert.reason_codes.map((rc) => (
+                          <span key={rc} className="badge badge-pending mono">
+                            {rc}
+                          </span>
+                        ))}
+                      </div>
+                      <div className="mono" style={{ fontSize: "11px", color: "#334155" }}>
+                        Context: <strong>{detailAlert.road_context_type}</strong> · Cutoffs:{" "}
+                        {JSON.stringify(
+                          (detailAlert.applied_thresholds as { risk_engine?: { risk_levels?: unknown } })
+                            ?.risk_engine?.risk_levels ?? {}
+                        )}{" "}
+                        · Weights:{" "}
+                        {JSON.stringify(
+                          (detailAlert.applied_thresholds as { risk_engine?: { weights?: unknown } })
+                            ?.risk_engine?.weights ?? {}
+                        )}
+                      </div>
+                    </div>
+                  )}
 
                   {detailAlert.missing_modules.length > 0 && (
                     <div
@@ -710,6 +851,8 @@ export function App() {
                     </div>
                   </div>
 
+                  <EvidenceViewer token={token} evidence={detailAlert.evidence} />
+
                   <div style={{ borderTop: "1px solid #cbd5e1", paddingTop: "14px" }}>
                     <h4 className="panel-title" style={{ marginBottom: "10px" }}>
                       Officer Verification &amp; Feedback
@@ -754,6 +897,16 @@ export function App() {
                         </div>
 
                         <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                          {detailAlert.status === "flagged" && (
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              disabled={actionBusy}
+                              onClick={() => void handleDecision("pending_review")}
+                            >
+                              Move to Pending Review
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="btn btn-danger"
@@ -772,7 +925,7 @@ export function App() {
                           </button>
                           <button
                             type="button"
-                            className="btn btn-primary"
+                            className="btn btn-secondary"
                             disabled={actionBusy || !noteInput.trim()}
                             onClick={() => void handleDecision("note_only")}
                           >
@@ -837,7 +990,12 @@ export function App() {
           />
         )}
 
-        {activeTab === "map" && <CorridorMap sites={sites} />}
+        {activeTab === "map" && (
+          <div style={{ display: "grid", gap: "16px" }}>
+            <AnalyticsCharts analytics={analytics} />
+            <CorridorMap sites={sites} />
+          </div>
+        )}
 
         {activeTab === "eval" && (
           <div style={{ display: "grid", gap: "16px" }}>

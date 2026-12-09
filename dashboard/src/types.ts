@@ -1,6 +1,8 @@
 export type RiskLevel = "low" | "medium" | "high";
-export type AlertStatus = "pending" | "confirmed" | "dismissed";
-export type OfficerRole = "traffic_officer" | "rto_inspector" | "supervisor" | "auditor";
+export type AlertStatus = "flagged" | "pending_review" | "pending" | "confirmed" | "dismissed";
+export type OfficerDecision = "pending_review" | "confirmed" | "dismissed" | "note_only";
+export type OfficerRole = "traffic_officer" | "rto_inspector" | "supervisor" | "auditor" | "admin";
+export type RoadContextType = "straight" | "normal_bend" | "sharp_bend" | "bridge";
 
 export interface AuthenticatedUser {
   user_id: string;
@@ -29,7 +31,24 @@ export interface SignalSummary {
   confidence: number;
   weight: number;
   evidence_uri?: string | null;
+  model_version?: string | null;
   metadata: Record<string, unknown>;
+}
+
+export interface EvidenceArtifact {
+  evidence_id: string;
+  event_id: string;
+  signal_id?: string | null;
+  site_id: string;
+  module: string;
+  media_type: "anpr_crop" | "thermal_frame" | "context_image" | "video_clip" | "audio_clip";
+  bucket: string;
+  object_key: string;
+  content_type: string;
+  size_bytes: number;
+  sha256: string;
+  expires_at: string;
+  created_at: string;
 }
 
 export interface RiskEvent {
@@ -51,7 +70,14 @@ export interface RiskEvent {
   risk_score: number;
   overall_confidence: number;
   explanation: string[];
+  reason_codes: string[];
   recommended_action: string;
+  ruleset_version: string;
+  calibrated: boolean;
+  road_context_type: RoadContextType;
+  applied_thresholds: Record<string, unknown>;
+  is_synthetic: boolean;
+  evidence: EvidenceArtifact[];
   requires_human_review: true;
   status: AlertStatus;
 }
@@ -61,7 +87,7 @@ export interface OfficerAction {
   event_id: string;
   officer_id: string;
   officer_role: OfficerRole;
-  decision: "confirmed" | "dismissed" | "note_only";
+  decision: OfficerDecision;
   note: string;
   inspection_outcome?: string | null;
   created_at: string;
@@ -80,14 +106,44 @@ export interface SiteInfo {
     thermal_camera_id: string;
     wim_sensor_id: string;
   };
+  road_context?: {
+    context_type?: RoadContextType;
+    speed_limit_kmh?: number;
+    lane_count?: number;
+    approach_gradient_pct?: number;
+  };
   total_passes: number;
+  unflagged_passes?: number;
+  flagged_passes?: number;
   high_risk_count: number;
   medium_risk_count: number;
   pending_count: number;
 }
 
+export interface PassCounterAnalytics {
+  passes_per_site: Array<{
+    site_id: string;
+    total_screened: number;
+    flagged_count: number;
+    unflagged_count: number;
+  }>;
+  passes_per_site_hour: Array<{
+    site_id: string;
+    bucket_hour: string;
+    total_screened: number;
+    flagged_count: number;
+    unflagged_count: number;
+  }>;
+  score_distribution: Array<{
+    bucket: string;
+    count: number;
+  }>;
+}
+
 export interface EvalSummary {
   total_alerts: number;
+  flagged?: number;
+  pending_review?: number;
   pending: number;
   confirmed: number;
   dismissed: number;

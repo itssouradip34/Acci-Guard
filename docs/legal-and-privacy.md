@@ -1,5 +1,7 @@
 # Legal, Privacy, and Governance (India DPDP Act 2023 & Motor Vehicles Act)
 
+> **Status: PENDING LEGAL REVIEW** — This document has **not** received formal legal sign-off from Kolkata Police or West Bengal Transport Department legal counsel. Do not treat this draft as authorisation for live production deployment or personal data processing.
+
 ## 1. Purpose Limitation & Human Review
 * KRSIP operates strictly as a **pre-screening decision-support system** (`flags and refers`).
 * Automated challans, automated e-enforcement, or automated physical immobilization are explicitly prohibited.

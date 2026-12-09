@@ -1,22 +1,27 @@
-# Versioned Per-Site and Per-Road-Context Risk Engine Rules (Milestone 3)
+# Versioned Per-Site and Per-Road-Context Risk Engine Rules (Milestone 3 / 4)
 config_version: "3.0.0"
 ruleset_version: "krsip-rules-v3.0"
+calibrated: false
 
 # Distinct thresholds per road context (strictness rises: straight < normal_bend < sharp_bend < bridge)
 road_context_profiles:
   straight:
+    calibrated: false
     medium_min_score: 0.48
     high_min_score: 0.78
     severe_single_module_score: 0.85
   normal_bend:
+    calibrated: false
     medium_min_score: 0.40
     high_min_score: 0.70
     severe_single_module_score: 0.82
   sharp_bend:
+    calibrated: false
     medium_min_score: 0.33
     high_min_score: 0.62
     severe_single_module_score: 0.78
   bridge:
+    calibrated: false
     medium_min_score: 0.30
     high_min_score: 0.58
     severe_single_module_score: 0.75

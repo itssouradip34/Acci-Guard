@@ -24,8 +24,8 @@ ModuleName = Literal[
 ]
 
 RiskLevel = Literal["low", "medium", "high"]
-AlertStatus = Literal["pending", "confirmed", "dismissed"]
-OfficerDecision = Literal["confirmed", "dismissed", "note_only"]
+AlertStatus = Literal["flagged", "pending_review", "pending", "confirmed", "dismissed"]
+OfficerDecision = Literal["pending_review", "confirmed", "dismissed", "note_only"]
 OfficerRole = Literal["traffic_officer", "rto_inspector", "supervisor", "auditor", "admin"]
 MediaType = Literal["anpr_crop", "thermal_frame", "context_image", "video_clip", "audio_clip"]
 
@@ -160,12 +160,13 @@ class RiskEvent(BaseModel):
     reason_codes: List[str] = Field(default_factory=list)
     recommended_action: str
     ruleset_version: str = "phase1-rules-v1.1"
+    calibrated: bool = False
     road_context_type: RoadContextType = "bridge"
     applied_thresholds: Dict[str, Any] = Field(default_factory=dict)
     is_synthetic: bool = False
     evidence: List[Evidence] = Field(default_factory=list)
     requires_human_review: Literal[True] = True
-    status: AlertStatus = "pending"
+    status: AlertStatus = "flagged"
 
     @field_validator("requires_human_review")
     @classmethod

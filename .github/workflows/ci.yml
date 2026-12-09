@@ -38,6 +38,15 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks secret scan
+        run: |
+          GITLEAKS_VERSION=8.24.2
+          curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks detect --source . --config .gitleaks.toml --verbose --redact --exit-code 1
 
       - name: Start MinIO service container
         run: |
@@ -88,6 +97,17 @@ jobs:
               print(subprocess.run(["docker", "logs", "krsip-minio"], capture_output=True, text=True).stdout)
               raise RuntimeError("MinIO health check failed")
           print("Postgres, Redis, and MinIO are healthy.")
+          EOF
+
+      - name: Enforce Redis noeviction policy in CI
+        run: |
+          python - << 'EOF'
+          import redis
+          r = redis.Redis.from_url("redis://localhost:6379/0", decode_responses=True)
+          r.config_set("maxmemory-policy", "noeviction")
+          policy = r.config_get("maxmemory-policy").get("maxmemory-policy")
+          assert policy == "noeviction", f"Expected noeviction, got {policy}"
+          print("Verified Redis maxmemory-policy:", policy)
           EOF
 
       - name: Run Alembic Migrations Against Live Postgres

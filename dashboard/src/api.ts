@@ -4,6 +4,8 @@ import type {
   AuthenticatedUser,
   EvalSummary,
   OfficerAction,
+  OfficerDecision,
+  PassCounterAnalytics,
   RiskEvent,
   SiteInfo,
 } from "./types";
@@ -44,11 +46,12 @@ export async function login(
 
 export async function fetchAlerts(
   token: string,
-  filters?: { status?: string; risk_level?: string }
+  filters?: { status?: string; risk_level?: string; site_id?: string }
 ): Promise<RiskEvent[]> {
   const params = new URLSearchParams();
   if (filters?.status && filters.status !== "all") params.set("status", filters.status);
   if (filters?.risk_level && filters.risk_level !== "all") params.set("risk_level", filters.risk_level);
+  if (filters?.site_id && filters.site_id !== "all") params.set("site_id", filters.site_id);
   const qs = params.toString();
   return request(`/api/v1/alerts${qs ? `?${qs}` : ""}`, {}, token);
 }
@@ -64,7 +67,7 @@ export async function submitOfficerAction(
   token: string,
   eventId: string,
   payload: {
-    decision: "confirmed" | "dismissed" | "note_only";
+    decision: OfficerDecision;
     note: string;
     inspection_outcome?: string;
   }
@@ -83,6 +86,28 @@ export async function fetchSites(token: string): Promise<SiteInfo[]> {
   return request("/api/v1/sites", {}, token);
 }
 
+export async function fetchPassCounterAnalytics(token: string): Promise<PassCounterAnalytics> {
+  return request("/api/v1/analytics/pass-counters", {}, token);
+}
+
+export async function fetchEvidenceBlobUrl(token: string, evidenceId: string): Promise<string> {
+  const res = await fetch(`${API_BASE}/api/v1/evidence/${evidenceId}/content`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const data = await res.json();
+      if (data?.detail) msg = String(data.detail);
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
+}
+
 export async function fetchEvalSummary(token: string): Promise<EvalSummary> {
   return request("/api/v1/eval/summary", {}, token);
 }
@@ -93,6 +118,15 @@ export async function fetchAuditLogs(token: string): Promise<AuditLogEntry[]> {
 
 export async function simulatePilotPass(token: string): Promise<RiskEvent> {
   return request("/api/v1/demo/simulate-pass", { method: "POST" }, token);
+}
+
+export async function simulateFourSiteTraffic(token: string): Promise<{
+  batch_tag: string;
+  sites_covered: string[];
+  submitted_count: number;
+  processed_count: number;
+}> {
+  return request("/api/v1/demo/simulate-traffic", { method: "POST" }, token);
 }
 
 export interface WebcamScreenResponse {
@@ -143,6 +177,8 @@ export async function screenCameraImage(
 }
 
 export function formatAlertStatusLabel(status: AlertStatus): string {
+  if (status === "flagged") return "Flagged";
+  if (status === "pending_review") return "Pending Review";
   if (status === "confirmed") return "Confirmed";
   if (status === "dismissed") return "Dismissed";
   return "Pending Review";

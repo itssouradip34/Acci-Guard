@@ -28,6 +28,13 @@ from .stubs import WorkerAnalysisJob
 
 logger = logging.getLogger("krsip.worker.consumer")
 
+_MEDIA_TYPE_MAP = {
+    "image": "context_image",
+    "thermal_frame": "thermal_frame",
+    "video": "video_clip",
+    "audio": "audio_clip",
+}
+
 IngestSignalFn = Callable[
     [Session, ModuleSignal, PassStagingBuffer, bool],
     tuple[RiskEvent, bool, str],
@@ -57,7 +64,38 @@ class AnalysisWorkerConsumer:
         self.base_retry_delay_seconds = base_retry_delay_seconds
 
     def process_job(self, job: QueuedAnalysisJob) -> Dict[str, Any]:
-        """Execute a single queued analysis job, returning status summary."""
+        """Idempotently execute a queued analysis job, returning status summary."""
+        with self.session_factory() as db:
+            idem_row = (
+                db.query(IngestIdempotencyRecord)
+                .filter(
+                    IngestIdempotencyRecord.site_id == job.site_id,
+                    IngestIdempotencyRecord.idempotency_key == job.idempotency_key,
+                )
+                .first()
+            )
+            if idem_row is not None:
+                from services.api.main import UploadIngestResponse
+
+                prior = UploadIngestResponse.model_validate_json(idem_row.response_json)
+                if prior.status == "completed":
+                    replayed_summary = {
+                        "job_id": job.job_id,
+                        "pass_id": job.pass_id,
+                        "site_id": job.site_id,
+                        "status": "completed",
+                        "idempotent_replay": True,
+                        "attempt": job.attempt,
+                        "persisted": prior.persisted,
+                        "pass_status": prior.pass_status,
+                        "risk_event_id": str(prior.risk_event.event_id) if prior.risk_event else None,
+                        "risk_level": prior.risk_event.risk_level if prior.risk_event else None,
+                        "signal_ids": list(prior.signal_ids),
+                        "modules": list(prior.modules),
+                    }
+                    self.queue.set_job_status(job.job_id, replayed_summary)
+                    return replayed_summary
+
         raw_bytes, job_metadata = decrypt_job_payload(job)
         analysis_job = WorkerAnalysisJob(
             pass_id=job.pass_id,
@@ -86,55 +124,58 @@ class AnalysisWorkerConsumer:
                 )
 
             if persisted and risk_event is not None:
-                clean_site = "".join(c for c in job.site_id if c.isalnum() or c in "-_") or "site"
-                clean_pass = "".join(c for c in job.pass_id if c.isalnum() or c in "-_") or "pass"
-                object_key = (
-                    f"{clean_site}/{clean_pass}/"
-                    f"{job.media_kind}_{job.sha256[:12]}_{uuid.uuid4().hex[:8]}.{job.safe_extension}"
+                existing_ev = (
+                    db.query(EvidenceRecord)
+                    .filter(
+                        EvidenceRecord.event_id == str(risk_event.event_id),
+                        EvidenceRecord.sha256 == job.sha256,
+                    )
+                    .first()
                 )
-                stored = self.object_storage.put_bytes(
-                    object_key=object_key,
-                    data=raw_bytes,
-                    content_type=job.canonical_mime,
-                )
-                media_type_map = {
-                    "image": "context_image",
-                    "thermal_frame": "thermal_frame",
-                    "video": "video_clip",
-                    "audio": "audio_clip",
-                }
-                ev_id = uuid.uuid4()
-                ev_record = EvidenceRecord(
-                    evidence_id=str(ev_id),
-                    event_id=str(risk_event.event_id),
-                    signal_id=str(stub_signals[0].signal_id) if stub_signals else None,
-                    site_id=job.site_id,
-                    module=stub_signals[0].module if stub_signals else "anpr",
-                    media_type=media_type_map[job.media_kind],
-                    bucket=stored.bucket,
-                    object_key=stored.object_key,
-                    content_type=stored.content_type,
-                    size_bytes=stored.size_bytes,
-                    sha256=stored.sha256,
-                    expires_at=ttl_expires_at,
-                )
-                db.add(ev_record)
-                ev_model = Evidence(
-                    evidence_id=ev_id,
-                    event_id=risk_event.event_id,
-                    signal_id=stub_signals[0].signal_id if stub_signals else None,
-                    site_id=job.site_id,
-                    module=ev_record.module,
-                    media_type=ev_record.media_type,  # type: ignore[arg-type]
-                    bucket=stored.bucket,
-                    object_key=stored.object_key,
-                    content_type=stored.content_type,
-                    size_bytes=stored.size_bytes,
-                    sha256=stored.sha256,
-                    expires_at=ttl_expires_at,
-                )
-                risk_event.evidence = list(risk_event.evidence) + [ev_model]
-                db.commit()
+                if existing_ev is None:
+                    clean_site = "".join(c for c in job.site_id if c.isalnum() or c in "-_") or "site"
+                    clean_pass = "".join(c for c in job.pass_id if c.isalnum() or c in "-_") or "pass"
+                    object_key = (
+                        f"{clean_site}/{clean_pass}/"
+                        f"{job.media_kind}_{job.sha256[:12]}_{uuid.uuid4().hex[:8]}.{job.safe_extension}"
+                    )
+                    stored = self.object_storage.put_bytes(
+                        object_key=object_key,
+                        data=raw_bytes,
+                        content_type=job.canonical_mime,
+                    )
+                    ev_id = uuid.uuid4()
+                    ev_record = EvidenceRecord(
+                        evidence_id=str(ev_id),
+                        event_id=str(risk_event.event_id),
+                        signal_id=str(stub_signals[0].signal_id) if stub_signals else None,
+                        site_id=job.site_id,
+                        module=stub_signals[0].module if stub_signals else "anpr",
+                        media_type=_MEDIA_TYPE_MAP[job.media_kind],
+                        bucket=stored.bucket,
+                        object_key=stored.object_key,
+                        content_type=stored.content_type,
+                        size_bytes=stored.size_bytes,
+                        sha256=stored.sha256,
+                        expires_at=ttl_expires_at,
+                    )
+                    db.add(ev_record)
+                    ev_model = Evidence(
+                        evidence_id=ev_id,
+                        event_id=risk_event.event_id,
+                        signal_id=stub_signals[0].signal_id if stub_signals else None,
+                        site_id=job.site_id,
+                        module=ev_record.module,
+                        media_type=ev_record.media_type,  # type: ignore[arg-type]
+                        bucket=stored.bucket,
+                        object_key=stored.object_key,
+                        content_type=stored.content_type,
+                        size_bytes=stored.size_bytes,
+                        sha256=stored.sha256,
+                        expires_at=ttl_expires_at,
+                    )
+                    risk_event.evidence = list(risk_event.evidence) + [ev_model]
+                    db.commit()
 
             # Update cached idempotency response cleanly (still holding NO plaintext plates)
             idem_row = (
@@ -177,6 +218,7 @@ class AnalysisWorkerConsumer:
             "pass_id": job.pass_id,
             "site_id": job.site_id,
             "status": "completed",
+            "idempotent_replay": False,
             "attempt": job.attempt,
             "persisted": persisted,
             "pass_status": pass_status,
@@ -193,7 +235,9 @@ class AnalysisWorkerConsumer:
         if job is None:
             return None
         try:
-            return self.process_job(job)
+            summary = self.process_job(job)
+            self.queue.ack(job.job_id)
+            return summary
         except Exception as exc:
             err_msg = f"{type(exc).__name__}: {exc}"
             logger.warning(

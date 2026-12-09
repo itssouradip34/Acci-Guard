@@ -17,6 +17,7 @@ services:
 
   redis:
     image: redis:8.6.10-alpine3.23
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
     ports:
       - "6379:6379"
     healthcheck:

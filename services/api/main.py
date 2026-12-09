@@ -45,12 +45,14 @@ from services.common.database import (
     OfficerActionRecord,
     RiskEventRecord,
     SignalRecord,
+    SiteHourlyCounterRecord,
     SitePassCounterRecord,
     SiteRecord,
     get_db,
 )
 from services.worker.queue import (
     AnalysisQueue,
+    JobTooLargeError,
     QueuedAnalysisJob,
     create_analysis_queue,
     encrypt_job_payload,
@@ -317,8 +319,10 @@ def _increment_site_counter(
     timestamp: datetime,
     flagged: bool,
     risk_level: str,
+    risk_score: float = 0.0,
 ) -> None:
-    bucket_date = _ensure_utc(timestamp).date().isoformat()
+    ts_utc = _ensure_utc(timestamp)
+    bucket_date = ts_utc.date().isoformat()
     counter = db.get(SitePassCounterRecord, (site_id, bucket_date))
     if counter is None:
         counter = SitePassCounterRecord(
@@ -345,6 +349,39 @@ def _increment_site_counter(
     elif risk_level == "high":
         counter.high_count += 1
     counter.updated_at = datetime.now(timezone.utc)
+
+    bucket_hour = ts_utc.strftime("%Y-%m-%dT%H:00Z")
+    hourly = db.get(SiteHourlyCounterRecord, (site_id, bucket_hour))
+    if hourly is None:
+        hourly = SiteHourlyCounterRecord(
+            site_id=site_id,
+            bucket_hour=bucket_hour,
+            total_screened=0,
+            flagged_count=0,
+            unflagged_count=0,
+            score_00_02_count=0,
+            score_02_04_count=0,
+            score_04_06_count=0,
+            score_06_08_count=0,
+            score_08_10_count=0,
+        )
+        db.add(hourly)
+    hourly.total_screened += 1
+    if flagged:
+        hourly.flagged_count += 1
+    else:
+        hourly.unflagged_count += 1
+    if risk_score < 0.2:
+        hourly.score_00_02_count += 1
+    elif risk_score < 0.4:
+        hourly.score_02_04_count += 1
+    elif risk_score < 0.6:
+        hourly.score_04_06_count += 1
+    elif risk_score < 0.8:
+        hourly.score_06_08_count += 1
+    else:
+        hourly.score_08_10_count += 1
+    hourly.updated_at = datetime.now(timezone.utc)
 
 
 def _sanitized_payload_json(event: RiskEvent) -> str:
@@ -391,12 +428,14 @@ def _hydrate_event_for_user(
     ]
 
     settings = get_settings()
-    if user.role == "auditor" and settings.mask_plates_for_readonly:
-        # payload_json already stores the masked plate; avoid double-masking
+    allowed_plaintext_roles = ("traffic_officer", "rto_inspector", "supervisor")
+    if user.role not in allowed_plaintext_roles and settings.mask_plates_for_readonly:
+        # payload_json already stores the masked plate; do not expose plaintext to readonly/admin roles
         return event
 
     plaintext_plate = decrypt_plate(row.plate_ciphertext, row.plate_nonce, row.encryption_key_id)
     event.vehicle.plate = plaintext_plate
+    event.vehicle.plate_masked = mask_plate(plaintext_plate)
     if event.vehicle_profile is not None:
         event.vehicle_profile.plate = plaintext_plate
     return event
@@ -524,6 +563,7 @@ def _persist_flagged_pass(
             timestamp=risk_event.timestamp,
             flagged=True,
             risk_level=risk_event.risk_level,
+            risk_score=risk_event.risk_score,
         )
 
     db.flush()
@@ -644,6 +684,7 @@ def _ingest_signal_for_pass(
             timestamp=risk_event.timestamp,
             flagged=False,
             risk_level=risk_event.risk_level,
+            risk_score=risk_event.risk_score,
         )
         db.commit()
         return risk_event, False, "completed_unflagged"
@@ -682,6 +723,7 @@ def flush_expired_passes(
                 timestamp=risk_event.timestamp,
                 flagged=False,
                 risk_level=risk_event.risk_level,
+                risk_score=risk_event.risk_score,
             )
             db.commit()
             results.append(
@@ -771,8 +813,8 @@ def create_app() -> FastAPI:
 
     app = FastAPI(
         title="KRSIP - Kolkata Road Safety Intelligence Platform",
-        version="0.3.0",
-        description="Milestone 3 heavy-vehicle pre-screening, queued worker analysis, and officer review API.",
+        version="0.4.0",
+        description="Milestone 4 dashboard, review workflow, simulator, and reliable worker pre-screening API.",
         lifespan=lifespan,
     )
     app.state.object_storage = object_storage
@@ -899,7 +941,12 @@ def create_app() -> FastAPI:
     ) -> List[RiskEvent]:
         query = db.query(RiskEventRecord)
         if status_filter:
-            query = query.filter(RiskEventRecord.status == status_filter)
+            if status_filter == "unreviewed":
+                query = query.filter(RiskEventRecord.status.in_(["flagged", "pending_review", "pending"]))
+            elif status_filter == "pending":
+                query = query.filter(RiskEventRecord.status.in_(["pending", "pending_review"]))
+            else:
+                query = query.filter(RiskEventRecord.status == status_filter)
         if risk_level:
             query = query.filter(RiskEventRecord.risk_level == risk_level)
         if site_id:
@@ -972,7 +1019,16 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail="Alert not found.")
 
         alert = _hydrate_event_for_user(row, db, user)
-        if body.decision in ("confirmed", "dismissed"):
+        if body.decision == "pending_review":
+            if row.status in ("confirmed", "dismissed"):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Cannot move alert from '{row.status}' back to 'pending_review'.",
+                )
+            alert.status = "pending_review"
+            row.status = "pending_review"
+            row.payload_json = _sanitized_payload_json(alert)
+        elif body.decision in ("confirmed", "dismissed"):
             alert.status = body.decision
             row.status = body.decision
             row.payload_json = _sanitized_payload_json(alert)
@@ -1028,7 +1084,7 @@ def create_app() -> FastAPI:
 
     @app.get("/api/v1/sites")
     def get_sites(
-        _user: AuthenticatedUser = Depends(get_current_user),
+        user: AuthenticatedUser = Depends(get_current_user),
         db: Session = Depends(get_db),
     ) -> List[Dict[str, Any]]:
         sites = db.query(SiteRecord).all()
@@ -1058,10 +1114,118 @@ def create_app() -> FastAPI:
                     "flagged_passes": len(events),
                     "high_risk_count": sum(1 for e in events if e.risk_level == "high"),
                     "medium_risk_count": sum(1 for e in events if e.risk_level == "medium"),
-                    "pending_count": sum(1 for e in events if e.status == "pending"),
+                    "pending_count": sum(
+                        1 for e in events if e.status in ("flagged", "pending_review", "pending")
+                    ),
                 }
             )
+        _record_audit(
+            db,
+            actor_id=user.user_id,
+            actor_role=user.role,
+            action="sites_viewed",
+            target_type="site_list",
+            details={"site_count": len(out)},
+        )
         return out
+
+    @app.get("/api/v1/evidence/{evidence_id}/content")
+    def get_evidence_content(
+        evidence_id: str,
+        user: AuthenticatedUser = Depends(get_current_user),
+        db: Session = Depends(get_db),
+    ) -> Response:
+        row = db.get(EvidenceRecord, evidence_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Evidence artifact not found.")
+        now_utc = datetime.now(timezone.utc)
+        expires_at = _ensure_utc(row.expires_at)
+        if expires_at <= now_utc:
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE,
+                detail="Evidence artifact expired under retention policy.",
+            )
+        try:
+            raw = object_storage.get_bytes(row.object_key)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Evidence object missing from storage.") from exc
+
+        _record_audit(
+            db,
+            actor_id=user.user_id,
+            actor_role=user.role,
+            action="evidence_viewed",
+            target_type="evidence",
+            target_id=evidence_id,
+            details={
+                "event_id": row.event_id,
+                "site_id": row.site_id,
+                "media_type": row.media_type,
+                "expires_at": expires_at.isoformat(),
+            },
+        )
+        return Response(
+            content=raw,
+            media_type=row.content_type,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "X-Evidence-Expires-At": expires_at.isoformat(),
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.get("/api/v1/analytics/pass-counters")
+    def get_pass_counter_analytics(
+        user: AuthenticatedUser = Depends(get_current_user),
+        db: Session = Depends(get_db),
+    ) -> Dict[str, Any]:
+        hourly_rows = (
+            db.query(SiteHourlyCounterRecord)
+            .order_by(SiteHourlyCounterRecord.bucket_hour.asc(), SiteHourlyCounterRecord.site_id.asc())
+            .all()
+        )
+        daily_rows = db.query(SitePassCounterRecord).all()
+
+        site_totals: Dict[str, Dict[str, Any]] = {}
+        for d in daily_rows:
+            entry = site_totals.setdefault(
+                d.site_id,
+                {"site_id": d.site_id, "total_screened": 0, "flagged_count": 0, "unflagged_count": 0},
+            )
+            entry["total_screened"] += d.total_screened
+            entry["flagged_count"] += d.flagged_count
+            entry["unflagged_count"] += d.unflagged_count
+
+        score_bins = [
+            {"bucket": "0.0-0.2", "count": sum(h.score_00_02_count for h in hourly_rows)},
+            {"bucket": "0.2-0.4", "count": sum(h.score_02_04_count for h in hourly_rows)},
+            {"bucket": "0.4-0.6", "count": sum(h.score_04_06_count for h in hourly_rows)},
+            {"bucket": "0.6-0.8", "count": sum(h.score_06_08_count for h in hourly_rows)},
+            {"bucket": "0.8-1.0", "count": sum(h.score_08_10_count for h in hourly_rows)},
+        ]
+        passes_per_site_hour = [
+            {
+                "site_id": h.site_id,
+                "bucket_hour": h.bucket_hour,
+                "total_screened": h.total_screened,
+                "flagged_count": h.flagged_count,
+                "unflagged_count": h.unflagged_count,
+            }
+            for h in hourly_rows
+        ]
+        _record_audit(
+            db,
+            actor_id=user.user_id,
+            actor_role=user.role,
+            action="analytics_counters_viewed",
+            target_type="site_pass_counters",
+            details={"hour_buckets": len(passes_per_site_hour)},
+        )
+        return {
+            "passes_per_site": list(site_totals.values()),
+            "passes_per_site_hour": passes_per_site_hour,
+            "score_distribution": score_bins,
+        }
 
     @app.get("/api/v1/eval/summary")
     def get_eval_summary(
@@ -1071,7 +1235,9 @@ def create_app() -> FastAPI:
         events = db.query(RiskEventRecord).all()
         confirmed = sum(1 for e in events if e.status == "confirmed")
         dismissed = sum(1 for e in events if e.status == "dismissed")
-        pending = sum(1 for e in events if e.status == "pending")
+        flagged = sum(1 for e in events if e.status == "flagged")
+        pending_review = sum(1 for e in events if e.status == "pending_review")
+        pending = sum(1 for e in events if e.status in ("flagged", "pending_review", "pending"))
         reviewed = confirmed + dismissed
         live_precision_proxy = round(confirmed / reviewed, 4) if reviewed > 0 else None
 
@@ -1082,6 +1248,8 @@ def create_app() -> FastAPI:
 
         return {
             "total_alerts": len(events),
+            "flagged": flagged,
+            "pending_review": pending_review,
             "pending": pending,
             "confirmed": confirmed,
             "dismissed": dismissed,
@@ -1197,6 +1365,136 @@ def create_app() -> FastAPI:
         assert latest_event is not None
         return latest_event
 
+    @app.post("/api/v1/demo/simulate-traffic")
+    def simulate_four_site_traffic(
+        user: AuthenticatedUser = Depends(
+            require_roles("traffic_officer", "rto_inspector", "supervisor")
+        ),
+        db: Session = Depends(get_db),
+    ) -> Dict[str, Any]:
+        if settings.env.lower() == "production" or settings.worker_mode != "stub":
+            raise HTTPException(
+                status_code=403,
+                detail="Synthetic traffic simulation is disabled in production.",
+            )
+        from services.worker.consumer import AnalysisWorkerConsumer
+        from tools.simulate_traffic import (
+            SCRIPTED_FOUR_SITE_TRAFFIC,
+            render_synthetic_evidence_frame,
+        )
+
+        tag = uuid.uuid4().hex[:6].upper()
+        now_ref = datetime.now(timezone.utc).replace(minute=15, second=0, microsecond=0)
+        site_cfg = load_pilot_site_config()
+        ttl_expires_at = datetime.now(timezone.utc) + timedelta(days=site_cfg.retention.media_ttl_days)
+        session_factory = SessionLocal if SessionLocal is not db_mod.SessionLocal else db_mod.SessionLocal
+
+        submitted_passes: List[Dict[str, Any]] = []
+        for idx, vehicle in enumerate(SCRIPTED_FOUR_SITE_TRAFFIC):
+            raw_bytes, mime, _fname = render_synthetic_evidence_frame(vehicle)
+            pass_id = f"PASS-SIM-{tag}-{idx + 1:02d}"
+            captured_at = now_ref + timedelta(hours=vehicle.hour_offset, minutes=idx * 3)
+            sanitized = inspect_and_sanitize_upload(
+                media_kind=vehicle.media_kind,  # type: ignore[arg-type]
+                raw_bytes=raw_bytes,
+                declared_content_type=mime,
+                settings=settings,
+            )
+            meta: Dict[str, Any] = {
+                "simulate_risk": vehicle.simulate_risk,
+                "simulate_unreadable": vehicle.simulate_unreadable,
+                "plate": vehicle.plate,
+                "vehicle_category": vehicle.vehicle_category,
+                "simulator_description": vehicle.description,
+                "incomplete_only": vehicle.incomplete_only,
+            }
+            if vehicle.measured_gvw_kg is not None and not vehicle.incomplete_only:
+                meta["measured_gvw_kg"] = vehicle.measured_gvw_kg
+
+            job_id = str(uuid.uuid4())
+            idem_key = f"sim-ui-{tag}-{idx + 1:02d}"
+            enc_b64, nonce_b64, meta_b64, meta_nonce_b64, key_id = encrypt_job_payload(
+                job_id,
+                sanitized.raw_bytes,
+                metadata=meta,
+                settings=settings,
+            )
+            queued_job = QueuedAnalysisJob(
+                job_id=job_id,
+                pass_id=pass_id,
+                site_id=vehicle.site_id,
+                sensor_id=vehicle.sensor_id,
+                media_kind=sanitized.media_kind,
+                canonical_mime=sanitized.canonical_mime,
+                safe_extension=sanitized.safe_extension,
+                sha256=sanitized.sha256,
+                size_bytes=sanitized.size_bytes,
+                captured_at=captured_at,
+                is_synthetic=True,
+                idempotency_key=idem_key,
+                encrypted_metadata_b64=meta_b64,
+                metadata_nonce_b64=meta_nonce_b64,
+                encrypted_payload_b64=enc_b64,
+                payload_nonce_b64=nonce_b64,
+                payload_key_id=key_id,
+            )
+            db.add(
+                IngestIdempotencyRecord(
+                    site_id=vehicle.site_id,
+                    idempotency_key=idem_key,
+                    request_sha256=sanitized.sha256,
+                    pass_id=pass_id,
+                    media_kind=sanitized.media_kind,
+                    status_code=202,
+                    response_json=UploadIngestResponse(
+                        job_id=job_id,
+                        pass_id=pass_id,
+                        site_id=vehicle.site_id,
+                        media_kind=sanitized.media_kind,
+                        canonical_mime=sanitized.canonical_mime,
+                        sha256=sanitized.sha256,
+                        size_bytes=sanitized.size_bytes,
+                        idempotency_key=idem_key,
+                        status="queued",
+                        is_synthetic=True,
+                    ).model_dump_json(),
+                    expires_at=ttl_expires_at,
+                )
+            )
+            db.commit()
+            analysis_queue.enqueue(queued_job)
+            submitted_passes.append({"pass_id": pass_id, "site_id": vehicle.site_id})
+
+        consumer = AnalysisWorkerConsumer(
+            queue=analysis_queue,
+            session_factory=session_factory,
+            staging_buffer=staging_buffer,
+            object_storage=object_storage,
+            ingest_signal_fn=lambda db_s, sig, sb, is_syn: _ingest_signal_for_pass(
+                db_s, sig, sb, is_synthetic=is_syn
+            ),
+        )
+        drained = consumer.drain_available(max_jobs=len(SCRIPTED_FOUR_SITE_TRAFFIC) + 5)
+        flushed = flush_expired_passes(
+            db, staging_buffer, now_ts=datetime.now(timezone.utc).timestamp() + 3600
+        )
+        _record_audit(
+            db,
+            actor_id=user.user_id,
+            actor_role=user.role,
+            action="demo_four_site_traffic_simulated",
+            target_type="simulation_batch",
+            target_id=tag,
+            details={"submitted": len(submitted_passes), "processed": len(drained)},
+        )
+        return {
+            "batch_tag": tag,
+            "sites_covered": sorted({p["site_id"] for p in submitted_passes}),
+            "submitted_count": len(submitted_passes),
+            "processed_count": len(drained),
+            "flushed_unflagged_or_incomplete": len(flushed),
+        }
+
     @app.post("/api/v1/anpr/screen-image", response_model=WebcamScreenResponse)
     def screen_camera_image(
         body: WebcamScreenRequest,
@@ -1211,7 +1509,12 @@ def create_app() -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=400, detail="Invalid base64 image payload.") from exc
 
-        arr = np.frombuffer(img_bytes, dtype=np.uint8)
+        sanitized_cam = inspect_and_sanitize_upload(
+            media_kind="image",
+            raw_bytes=img_bytes,
+            settings=get_settings(),
+        )
+        arr = np.frombuffer(sanitized_cam.raw_bytes, dtype=np.uint8)
         frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if frame is None or frame.size == 0:
             raise HTTPException(status_code=400, detail="Could not decode image frame.")
@@ -1497,7 +1800,13 @@ def create_app() -> FastAPI:
             payload_nonce_b64=nonce_b64,
             payload_key_id=key_id,
         )
-        analysis_queue.enqueue(queued_job)
+        try:
+            analysis_queue.enqueue(queued_job)
+        except JobTooLargeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=str(exc),
+            ) from exc
 
         response_obj = UploadIngestResponse(
             job_id=job_id,

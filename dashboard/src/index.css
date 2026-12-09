@@ -220,17 +220,23 @@ textarea {
   border-color: var(--risk-med-border);
 }
 
-.badge-low {
-  color: var(--risk-low-fg);
-  background: var(--risk-low-bg);
-  border-color: var(--risk-low-border);
-}
+  .badge-low {
+    color: var(--risk-low-fg);
+    background: var(--risk-low-bg);
+    border-color: var(--risk-low-border);
+  }
 
-.badge-pending {
-  color: #334155;
-  background: #f1f5f9;
-  border-color: #cbd5e1;
-}
+  .badge-flagged {
+    color: #9a3412;
+    background: #fff7ed;
+    border-color: #fed7aa;
+  }
+
+  .badge-pending {
+    color: #334155;
+    background: #f1f5f9;
+    border-color: #cbd5e1;
+  }
 
 .badge-confirmed {
   color: #1e3a8a;
