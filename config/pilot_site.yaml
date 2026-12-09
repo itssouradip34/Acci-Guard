@@ -9,6 +9,13 @@ site:
   longitude: 88.3292
   protected_segment: "Vidyasagar Setu Main Span"
   active_phase: 1
+  road_context:
+    bridge_or_flyover_type: "cable_stayed_bridge_approach"
+    speed_limit_kmh: 40
+    lane_count: 3
+    approach_gradient_pct: 3.5
+    heavy_vehicle_restriction_hours: "06:00-22:00 restricted (exemptions per Kolkata Police notification)"
+    notes: "Upstream screening point prior to Vidyasagar Setu toll plaza and central median."
 
 sensors:
   anpr_camera_id: "CAM-VS-ANPR-01"
@@ -67,6 +74,7 @@ thresholds:
     patchcore_anomaly_threshold: 0.55
 
   risk_engine:
+    ruleset_version: "phase1-rules-v1.1"
     weights:
       thermal: 0.30
       load: 0.30

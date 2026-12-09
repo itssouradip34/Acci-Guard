@@ -1,9 +1,27 @@
-"""SQLAlchemy persistence models and session factory for KRSIP."""
+"""SQLAlchemy ORM models and session factory for KRSIP Milestone 1.
+
+Storage invariants:
+- Plates are NEVER stored in plaintext: only AES-256-GCM ciphertext + nonce + key_id
+  and keyed HMAC-SHA256 blind index + hmac_key_id.
+- Unflagged passes are never written to risk_events, module_signals, or evidence;
+  only aggregate counts are recorded in site_pass_counters.
+- audit_logs have NO cascading foreign key so audit records survive evidence/event purges.
+"""
 
 from datetime import datetime, timezone
 from typing import Generator
 
-from sqlalchemy import Boolean, DateTime, Float, Integer, String, Text, create_engine
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    create_engine,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 from .config import get_settings
@@ -13,33 +31,44 @@ class Base(DeclarativeBase):
     pass
 
 
-class SignalRecord(Base):
-    __tablename__ = "module_signals"
+class SiteRecord(Base):
+    __tablename__ = "sites"
 
-    signal_id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    pass_id: Mapped[str] = mapped_column(String(64), index=True)
-    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    site_id: Mapped[str] = mapped_column(String(64), index=True)
-    sensor_id: Mapped[str] = mapped_column(String(64))
-    module: Mapped[str] = mapped_column(String(32), index=True)
-    finding: Mapped[str] = mapped_column(String(128))
-    score: Mapped[float] = mapped_column(Float)
-    confidence: Mapped[float] = mapped_column(Float)
-    plate: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
-    plate_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
-    vehicle_category: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    evidence_uri: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    metadata_json: Mapped[str] = mapped_column(Text, default="{}")
+    site_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(256))
+    corridor: Mapped[str] = mapped_column(String(256))
+    protected_segment: Mapped[str] = mapped_column(String(256))
+    latitude: Mapped[float] = mapped_column(Float)
+    longitude: Mapped[float] = mapped_column(Float)
+    active_phase: Mapped[int] = mapped_column(Integer, default=1)
+    sensor_inventory_json: Mapped[str] = mapped_column(Text, default="{}")
+    road_context_json: Mapped[str] = mapped_column(Text, default="{}")
+    sensor_key_hashes_json: Mapped[str] = mapped_column(Text, default="[]")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
 
 
 class RiskEventRecord(Base):
     __tablename__ = "risk_events"
+    __table_args__ = (
+        UniqueConstraint("site_id", "pass_id", name="uq_risk_events_site_pass"),
+    )
 
     event_id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    pass_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    pass_id: Mapped[str] = mapped_column(String(64), index=True)
     timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
-    site_id: Mapped[str] = mapped_column(String(64), index=True)
-    plate: Mapped[str] = mapped_column(String(32), index=True)
+    site_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("sites.site_id"), index=True
+    )
+
+    # Encrypted plate at rest + keyed HMAC blind index (no plaintext plate column)
+    plate_ciphertext: Mapped[str] = mapped_column(Text)
+    plate_nonce: Mapped[str] = mapped_column(String(64))
+    encryption_key_id: Mapped[str] = mapped_column(String(64))
+    plate_hmac: Mapped[str] = mapped_column(String(128), index=True)
+    hmac_key_id: Mapped[str] = mapped_column(String(64))
+
     plate_confidence: Mapped[float] = mapped_column(Float)
     vehicle_category: Mapped[str] = mapped_column(String(64))
     risk_level: Mapped[str] = mapped_column(String(16), index=True)
@@ -48,14 +77,67 @@ class RiskEventRecord(Base):
     requires_human_review: Mapped[bool] = mapped_column(Boolean, default=True)
     status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
     recommended_action: Mapped[str] = mapped_column(Text)
+    ruleset_version: Mapped[str] = mapped_column(String(64), default="phase1-rules-v1.1")
+    applied_thresholds_json: Mapped[str] = mapped_column(Text, default="{}")
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     payload_json: Mapped[str] = mapped_column(Text)
+
+
+class SignalRecord(Base):
+    __tablename__ = "module_signals"
+
+    signal_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    event_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("risk_events.event_id", ondelete="CASCADE"), index=True
+    )
+    pass_id: Mapped[str] = mapped_column(String(64), index=True)
+    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
+    site_id: Mapped[str] = mapped_column(String(64), index=True)
+    sensor_id: Mapped[str] = mapped_column(String(64))
+    module: Mapped[str] = mapped_column(String(32), index=True)
+    finding: Mapped[str] = mapped_column(String(128))
+    score: Mapped[float] = mapped_column(Float)
+    confidence: Mapped[float] = mapped_column(Float)
+    plate_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    vehicle_category: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    evidence_uri: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    metadata_json: Mapped[str] = mapped_column(Text, default="{}")
+
+
+class EvidenceRecord(Base):
+    __tablename__ = "evidence"
+
+    evidence_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    event_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("risk_events.event_id", ondelete="CASCADE"), index=True
+    )
+    signal_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("module_signals.signal_id", ondelete="SET NULL"), nullable=True
+    )
+    site_id: Mapped[str] = mapped_column(String(64), index=True)
+    module: Mapped[str] = mapped_column(String(32))
+    media_type: Mapped[str] = mapped_column(String(32), default="context_image")
+    bucket: Mapped[str] = mapped_column(String(128))
+    object_key: Mapped[str] = mapped_column(String(512), unique=True)
+    content_type: Mapped[str] = mapped_column(String(128))
+    size_bytes: Mapped[int] = mapped_column(Integer)
+    sha256: Mapped[str] = mapped_column(String(128))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
 
 
 class OfficerActionRecord(Base):
     __tablename__ = "officer_actions"
 
     action_id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    event_id: Mapped[str] = mapped_column(String(64), index=True)
+    event_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("risk_events.event_id", ondelete="CASCADE"), index=True
+    )
     officer_id: Mapped[str] = mapped_column(String(64), index=True)
     officer_role: Mapped[str] = mapped_column(String(32))
     decision: Mapped[str] = mapped_column(String(32))
@@ -67,6 +149,8 @@ class OfficerActionRecord(Base):
 
 
 class AuditLogRecord(Base):
+    """Independent tamper-evident audit ledger (never cascade-deleted)."""
+
     __tablename__ = "audit_logs"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -79,6 +163,26 @@ class AuditLogRecord(Base):
     details_json: Mapped[str] = mapped_column(Text, default="{}")
     hmac_signature: Mapped[str] = mapped_column(String(128))
     created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
+
+
+class SitePassCounterRecord(Base):
+    """Aggregate pass counters per site & UTC date (no plates, no media)."""
+
+    __tablename__ = "site_pass_counters"
+
+    site_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("sites.site_id"), primary_key=True
+    )
+    bucket_date: Mapped[str] = mapped_column(String(16), primary_key=True)
+    total_screened: Mapped[int] = mapped_column(Integer, default=0)
+    flagged_count: Mapped[int] = mapped_column(Integer, default=0)
+    unflagged_count: Mapped[int] = mapped_column(Integer, default=0)
+    low_count: Mapped[int] = mapped_column(Integer, default=0)
+    medium_count: Mapped[int] = mapped_column(Integer, default=0)
+    high_count: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
     )
 

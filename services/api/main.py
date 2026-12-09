@@ -1,14 +1,21 @@
-"""KRSIP FastAPI Application (Phase 0 & Phase 1).
+"""KRSIP FastAPI Application (Milestone 1 — Foundation & Pilot API).
 
-Provides authenticated alert review endpoints, sensor signal ingestion,
-officer feedback logging, tamper-evident audit logs, and site telemetry.
+Key Milestone 1 guarantees:
+- Separate plate encryption (AES-256-GCM) and HMAC blind-index keys validated at startup.
+- Flagged-only DB & object storage persistence: unflagged low-risk passes stay only in the
+  Redis/memory TTL staging buffer until completion/timeout and update aggregate counters only.
+- No plaintext plates in risk_events, module_signals, site_pass_counters, or audit_logs.
+- Non-cascading audit logs + expired evidence retention purge from DB and MinIO.
+- Per-site hashed X-Sensor-Key authentication.
 """
 
+import asyncio
 import base64
 import json
+import logging
 import uuid
-from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from contextlib import asynccontextmanager, suppress
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -16,26 +23,32 @@ import cv2
 import numpy as np
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import desc
+from sqlalchemy import desc, text
 from sqlalchemy.orm import Session
 
 from data.synthetic.generator import generate_synthetic_passes
 from services.anpr.detector import ANPRService
+from services.common import database as db_mod
 from services.common.config import get_settings, load_pilot_site_config
+from services.common.crypto import decrypt_plate, encrypt_plate, hash_site_sensor_key
 from services.common.database import (
     AuditLogRecord,
+    EvidenceRecord,
     OfficerActionRecord,
     RiskEventRecord,
-    SessionLocal,
     SignalRecord,
+    SitePassCounterRecord,
+    SiteRecord,
     get_db,
-    init_db,
 )
 from services.common.event_bus import MemoryEventBus
 from services.common.records_provider import MockVehicleRecordsProvider
+from services.common.retention import purge_expired_evidence
 from services.common.schemas import (
     AuditLogEntry,
+    Evidence,
     ModuleSignal,
     OfficerAction,
     OfficerActionRequest,
@@ -44,6 +57,7 @@ from services.common.schemas import (
 )
 from services.common.security import (
     AuthenticatedUser,
+    assert_site_sensor_authorized,
     authenticate_pilot_user,
     create_access_token,
     get_current_user,
@@ -52,9 +66,15 @@ from services.common.security import (
     sign_audit_payload,
     verify_sensor_ingest_key,
 )
+from services.common.staging import PassStagingBuffer, create_staging_buffer
+from services.common.storage import ObjectStorage, create_object_storage
 from services.risk_engine.engine import RiskAssessmentEngine, UnsupportedModuleError
 from services.vehicle_health.load.checker import LoadVerificationService
 from services.vehicle_health.thermal.screener import ThermalScreeningService
+
+# Re-exported so tests can monkeypatch api_main.SessionLocal if desired
+SessionLocal = db_mod.SessionLocal
+logger = logging.getLogger("krsip.api")
 
 
 class LoginRequest(BaseModel):
@@ -71,6 +91,8 @@ class LoginResponse(BaseModel):
 class SignalIngestResponse(BaseModel):
     signal_id: str
     pass_id: str
+    persisted: bool
+    pass_status: str
     risk_event: RiskEvent
 
 
@@ -105,11 +127,15 @@ class WebcamScreenResponse(BaseModel):
     load_signal: Optional[ModuleSignal] = None
     thermal_signal: Optional[ModuleSignal] = None
     risk_event: Optional[RiskEvent] = None
+    persisted: bool = False
 
 
 event_bus = MemoryEventBus()
 records_provider = MockVehicleRecordsProvider()
-anpr_service = ANPRService(records_provider=records_provider)
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
 def _record_audit(
@@ -148,94 +174,247 @@ def _record_audit(
     db.commit()
 
 
-def _ensure_utc(dt: datetime) -> datetime:
-    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+def _configured_site_key_hashes(site_id: str) -> List[str]:
+    settings = get_settings()
+    custom_map: Dict[str, Any] = {}
+    if settings.site_sensor_keys.strip():
+        custom_map = json.loads(settings.site_sensor_keys)
+    raw_entry = custom_map.get(site_id)
+    if raw_entry is not None:
+        raw_keys = raw_entry if isinstance(raw_entry, list) else [raw_entry]
+        return [hash_site_sensor_key(site_id, str(k)) for k in raw_keys if str(k).strip()]
+    return [hash_site_sensor_key(site_id, settings.sensor_ingest_key)]
 
 
-def _persist_and_assess_signal(db: Session, signal: ModuleSignal) -> RiskEvent:
-    engine = RiskAssessmentEngine(load_pilot_site_config())
-    engine.validate_signal_supported(signal)
+def _sync_pilot_site(db: Session) -> SiteRecord:
+    site_cfg = load_pilot_site_config()
+    site_meta = site_cfg.site
+    key_hashes = _configured_site_key_hashes(site_meta.site_id)
+    sensor_inv = site_cfg.sensors.model_dump()
+    road_ctx = site_meta.road_context.model_dump()
 
-    event_bus.publish_signal(signal)
-
-    existing_sig = db.get(SignalRecord, str(signal.signal_id))
-    if existing_sig is None:
-        sig_row = SignalRecord(
-            signal_id=str(signal.signal_id),
-            pass_id=signal.pass_id,
-            timestamp=signal.timestamp,
-            site_id=signal.site_id,
-            sensor_id=signal.sensor_id,
-            module=signal.module,
-            finding=signal.finding,
-            score=signal.score,
-            confidence=signal.confidence,
-            plate=signal.plate,
-            plate_confidence=signal.plate_confidence,
-            vehicle_category=signal.vehicle_category,
-            evidence_uri=signal.evidence_uri,
-            metadata_json=json.dumps(signal.metadata, default=str),
+    existing = db.get(SiteRecord, site_meta.site_id)
+    if existing is None:
+        row = SiteRecord(
+            site_id=site_meta.site_id,
+            name=site_meta.name,
+            corridor=site_meta.corridor,
+            protected_segment=site_meta.protected_segment,
+            latitude=site_meta.latitude,
+            longitude=site_meta.longitude,
+            active_phase=site_meta.active_phase,
+            sensor_inventory_json=json.dumps(sensor_inv),
+            road_context_json=json.dumps(road_ctx),
+            sensor_key_hashes_json=json.dumps(key_hashes),
         )
-        db.add(sig_row)
+        db.add(row)
         db.commit()
+        return row
 
-    rows = (
-        db.query(SignalRecord)
-        .filter(SignalRecord.pass_id == signal.pass_id)
-        .order_by(SignalRecord.timestamp.asc())
+    existing.name = site_meta.name
+    existing.corridor = site_meta.corridor
+    existing.protected_segment = site_meta.protected_segment
+    existing.latitude = site_meta.latitude
+    existing.longitude = site_meta.longitude
+    existing.active_phase = site_meta.active_phase
+    existing.sensor_inventory_json = json.dumps(sensor_inv)
+    existing.road_context_json = json.dumps(road_ctx)
+    existing.sensor_key_hashes_json = json.dumps(key_hashes)
+    db.commit()
+    return existing
+
+
+def _expected_modules_for_site(site_row: SiteRecord) -> List[str]:
+    try:
+        inv = json.loads(site_row.sensor_inventory_json or "{}")
+    except json.JSONDecodeError:
+        inv = {}
+    modules: List[str] = []
+    if inv.get("anpr_camera_id"):
+        modules.append("anpr")
+    if inv.get("wim_sensor_id"):
+        modules.append("load")
+    if inv.get("thermal_camera_id"):
+        modules.append("thermal")
+    return modules or load_pilot_site_config().sensors.expected_modules()
+
+
+def _increment_site_counter(
+    db: Session,
+    *,
+    site_id: str,
+    timestamp: datetime,
+    flagged: bool,
+    risk_level: str,
+) -> None:
+    bucket_date = _ensure_utc(timestamp).date().isoformat()
+    counter = db.get(SitePassCounterRecord, (site_id, bucket_date))
+    if counter is None:
+        counter = SitePassCounterRecord(
+            site_id=site_id,
+            bucket_date=bucket_date,
+            total_screened=0,
+            flagged_count=0,
+            unflagged_count=0,
+            low_count=0,
+            medium_count=0,
+            high_count=0,
+        )
+        db.add(counter)
+
+    counter.total_screened += 1
+    if flagged:
+        counter.flagged_count += 1
+    else:
+        counter.unflagged_count += 1
+    if risk_level == "low":
+        counter.low_count += 1
+    elif risk_level == "medium":
+        counter.medium_count += 1
+    elif risk_level == "high":
+        counter.high_count += 1
+    counter.updated_at = datetime.now(timezone.utc)
+
+
+def _sanitized_payload_json(event: RiskEvent) -> str:
+    """Serialize RiskEvent for DB storage with ZERO plaintext plate strings."""
+    clean = event.model_copy(deep=True)
+    clean.vehicle.plate = mask_plate(clean.vehicle.plate)
+    if clean.vehicle_profile is not None:
+        clean.vehicle_profile.plate = mask_plate(clean.vehicle_profile.plate)
+    for sig_summary in clean.signals:
+        if isinstance(sig_summary.metadata, dict) and "plate" in sig_summary.metadata:
+            sig_summary.metadata = {k: v for k, v in sig_summary.metadata.items() if k != "plate"}
+    return clean.model_dump_json()
+
+
+def _hydrate_event_for_user(
+    row: RiskEventRecord,
+    db: Session,
+    user: AuthenticatedUser,
+) -> RiskEvent:
+    event = RiskEvent.model_validate_json(row.payload_json)
+    evidence_rows = (
+        db.query(EvidenceRecord)
+        .filter(EvidenceRecord.event_id == row.event_id)
+        .order_by(EvidenceRecord.created_at.asc())
         .all()
     )
-    pass_signals = [
-        ModuleSignal(
-            signal_id=uuid.UUID(r.signal_id),
-            pass_id=r.pass_id,
-            timestamp=_ensure_utc(r.timestamp),
-            site_id=r.site_id,
-            sensor_id=r.sensor_id,
-            module=r.module,  # type: ignore[arg-type]
-            finding=r.finding,
-            score=r.score,
-            confidence=r.confidence,
-            plate=r.plate,
-            plate_confidence=r.plate_confidence,
-            vehicle_category=r.vehicle_category,
-            evidence_uri=r.evidence_uri,
-            metadata=json.loads(r.metadata_json or "{}"),
+    event.evidence = [
+        Evidence(
+            evidence_id=uuid.UUID(e.evidence_id),
+            event_id=uuid.UUID(e.event_id),
+            signal_id=uuid.UUID(e.signal_id) if e.signal_id else None,
+            site_id=e.site_id,
+            module=e.module,
+            media_type=e.media_type,  # type: ignore[arg-type]
+            bucket=e.bucket,
+            object_key=e.object_key,
+            content_type=e.content_type,
+            size_bytes=e.size_bytes,
+            sha256=e.sha256,
+            expires_at=_ensure_utc(e.expires_at),
+            created_at=_ensure_utc(e.created_at),
         )
-        for r in rows
+        for e in evidence_rows
     ]
 
+    settings = get_settings()
+    if user.role == "auditor" and settings.mask_plates_for_readonly:
+        # payload_json already stores the masked plate; avoid double-masking
+        return event
+
+    plaintext_plate = decrypt_plate(row.plate_ciphertext, row.plate_nonce, row.encryption_key_id)
+    event.vehicle.plate = plaintext_plate
+    if event.vehicle_profile is not None:
+        event.vehicle_profile.plate = plaintext_plate
+    return event
+
+
+def _is_flagged(event: RiskEvent, signals: List[ModuleSignal]) -> bool:
+    if event.risk_level in ("medium", "high"):
+        return True
+    return any(s.finding.startswith("manual_plate_check") for s in signals)
+
+
+def _assess_signals(
+    signals: List[ModuleSignal],
+    *,
+    is_synthetic: bool = False,
+) -> RiskEvent:
+    engine = RiskAssessmentEngine(load_pilot_site_config())
     profile = None
-    for s in pass_signals:
-        if s.plate and s.plate != "UNREADABLE":
-            profile = records_provider.lookup_by_plate(s.plate)
+    for sig in signals:
+        if sig.plate and sig.plate != "UNREADABLE":
+            profile = records_provider.lookup_by_plate(sig.plate)
             if profile is not None:
                 break
-
-    risk_event = engine.assess_pass(
-        pass_id=signal.pass_id,
-        site_id=signal.site_id,
-        signals=pass_signals,
+    return engine.assess_pass(
+        pass_id=signals[0].pass_id,
+        site_id=signals[0].site_id,
+        signals=signals,
         vehicle_profile=profile,
+        is_synthetic=is_synthetic,
     )
+
+
+def _persist_flagged_pass(
+    db: Session,
+    signals: List[ModuleSignal],
+    risk_event: RiskEvent,
+    *,
+    is_synthetic: bool = False,
+) -> RiskEvent:
+    encrypted = encrypt_plate(risk_event.vehicle.plate)
+    sanitized_json = _sanitized_payload_json(risk_event)
+    applied_json = json.dumps(risk_event.applied_thresholds, default=str)
 
     existing_event = (
         db.query(RiskEventRecord)
-        .filter(RiskEventRecord.pass_id == signal.pass_id)
+        .filter(
+            RiskEventRecord.site_id == risk_event.site_id,
+            RiskEventRecord.pass_id == risk_event.pass_id,
+        )
         .first()
     )
+
     if existing_event is not None:
+        prev_level = existing_event.risk_level
         risk_event.event_id = uuid.UUID(existing_event.event_id)
         risk_event.status = existing_event.status  # type: ignore[assignment]
         existing_event.timestamp = risk_event.timestamp
-        existing_event.plate = risk_event.vehicle.plate
+        existing_event.plate_ciphertext = encrypted.ciphertext_b64
+        existing_event.plate_nonce = encrypted.nonce_b64
+        existing_event.encryption_key_id = encrypted.key_id
+        existing_event.plate_hmac = encrypted.hmac_hex
+        existing_event.hmac_key_id = encrypted.hmac_key_id
         existing_event.plate_confidence = risk_event.vehicle.plate_confidence
         existing_event.vehicle_category = risk_event.vehicle.category
         existing_event.risk_level = risk_event.risk_level
         existing_event.risk_score = risk_event.risk_score
         existing_event.overall_confidence = risk_event.overall_confidence
         existing_event.recommended_action = risk_event.recommended_action
-        existing_event.payload_json = risk_event.model_dump_json()
+        existing_event.ruleset_version = risk_event.ruleset_version
+        existing_event.applied_thresholds_json = applied_json
+        existing_event.is_synthetic = existing_event.is_synthetic or is_synthetic
+        existing_event.payload_json = _sanitized_payload_json(risk_event)
+
+        if prev_level != risk_event.risk_level:
+            bucket_date = _ensure_utc(risk_event.timestamp).date().isoformat()
+            counter = db.get(SitePassCounterRecord, (risk_event.site_id, bucket_date))
+            if counter is not None:
+                if prev_level == "high" and counter.high_count > 0:
+                    counter.high_count -= 1
+                elif prev_level == "medium" and counter.medium_count > 0:
+                    counter.medium_count -= 1
+                elif prev_level == "low" and counter.low_count > 0:
+                    counter.low_count -= 1
+                if risk_event.risk_level == "high":
+                    counter.high_count += 1
+                elif risk_event.risk_level == "medium":
+                    counter.medium_count += 1
+                elif risk_event.risk_level == "low":
+                    counter.low_count += 1
     else:
         db.add(
             RiskEventRecord(
@@ -243,7 +422,11 @@ def _persist_and_assess_signal(db: Session, signal: ModuleSignal) -> RiskEvent:
                 pass_id=risk_event.pass_id,
                 timestamp=risk_event.timestamp,
                 site_id=risk_event.site_id,
-                plate=risk_event.vehicle.plate,
+                plate_ciphertext=encrypted.ciphertext_b64,
+                plate_nonce=encrypted.nonce_b64,
+                encryption_key_id=encrypted.key_id,
+                plate_hmac=encrypted.hmac_hex,
+                hmac_key_id=encrypted.hmac_key_id,
                 plate_confidence=risk_event.vehicle.plate_confidence,
                 vehicle_category=risk_event.vehicle.category,
                 risk_level=risk_event.risk_level,
@@ -252,47 +435,282 @@ def _persist_and_assess_signal(db: Session, signal: ModuleSignal) -> RiskEvent:
                 requires_human_review=True,
                 status=risk_event.status,
                 recommended_action=risk_event.recommended_action,
-                payload_json=risk_event.model_dump_json(),
+                ruleset_version=risk_event.ruleset_version,
+                applied_thresholds_json=applied_json,
+                is_synthetic=is_synthetic,
+                payload_json=sanitized_json,
             )
         )
+        _increment_site_counter(
+            db,
+            site_id=risk_event.site_id,
+            timestamp=risk_event.timestamp,
+            flagged=True,
+            risk_level=risk_event.risk_level,
+        )
+
+    db.flush()
+    for sig in signals:
+        if db.get(SignalRecord, str(sig.signal_id)) is None:
+            meta_clean = {k: v for k, v in sig.metadata.items() if k != "plate"}
+            db.add(
+                SignalRecord(
+                    signal_id=str(sig.signal_id),
+                    event_id=str(risk_event.event_id),
+                    pass_id=sig.pass_id,
+                    captured_at=_ensure_utc(sig.captured_at or sig.timestamp),
+                    received_at=_ensure_utc(sig.received_at or datetime.now(timezone.utc)),
+                    site_id=sig.site_id,
+                    sensor_id=sig.sensor_id,
+                    module=sig.module,
+                    finding=sig.finding,
+                    score=sig.score,
+                    confidence=sig.confidence,
+                    plate_confidence=sig.plate_confidence,
+                    vehicle_category=sig.vehicle_category,
+                    evidence_uri=sig.evidence_uri,
+                    metadata_json=json.dumps(meta_clean, default=str),
+                )
+            )
     db.commit()
     return risk_event
 
 
-def seed_initial_pilot_data(db: Session) -> None:
-    if db.query(RiskEventRecord).count() > 0:
-        return
-    samples = generate_synthetic_passes(count=12, seed=20261205)
-    for sample in samples:
-        for sig in sample.signals:
-            _persist_and_assess_signal(db, sig)
+def _ingest_signal_for_pass(
+    db: Session,
+    signal: ModuleSignal,
+    staging_buffer: PassStagingBuffer,
+    *,
+    is_synthetic: bool = False,
+) -> tuple[RiskEvent, bool, str]:
+    """Validate, stage, and either persist (flagged) or finalize counters (unflagged)."""
+    engine = RiskAssessmentEngine(load_pilot_site_config())
+    engine.validate_signal_supported(signal)
 
+    now_utc = datetime.now(timezone.utc)
+    if signal.received_at is None:
+        signal = signal.model_copy(update={"received_at": now_utc})
 
-def _apply_role_privacy(event: RiskEvent, user: AuthenticatedUser) -> RiskEvent:
+    event_bus.publish_signal(signal)
+
+    # Check if pass is already persisted (earlier signal already flagged this pass)
+    existing_event = (
+        db.query(RiskEventRecord)
+        .filter(
+            RiskEventRecord.site_id == signal.site_id,
+            RiskEventRecord.pass_id == signal.pass_id,
+        )
+        .first()
+    )
+    if existing_event is not None:
+        prior_rows = (
+            db.query(SignalRecord)
+            .filter(SignalRecord.event_id == existing_event.event_id)
+            .order_by(SignalRecord.captured_at.asc())
+            .all()
+        )
+        prior_signals: List[ModuleSignal] = []
+        decrypted_plate = decrypt_plate(
+            existing_event.plate_ciphertext,
+            existing_event.plate_nonce,
+            existing_event.encryption_key_id,
+        )
+        for r in prior_rows:
+            prior_signals.append(
+                ModuleSignal(
+                    signal_id=uuid.UUID(r.signal_id),
+                    pass_id=r.pass_id,
+                    captured_at=_ensure_utc(r.captured_at),
+                    received_at=_ensure_utc(r.received_at),
+                    site_id=r.site_id,
+                    sensor_id=r.sensor_id,
+                    module=r.module,  # type: ignore[arg-type]
+                    finding=r.finding,
+                    score=r.score,
+                    confidence=r.confidence,
+                    plate=decrypted_plate if r.module == "anpr" else None,
+                    plate_confidence=r.plate_confidence,
+                    vehicle_category=r.vehicle_category,
+                    evidence_uri=r.evidence_uri,
+                    metadata=json.loads(r.metadata_json or "{}"),
+                )
+            )
+        combined = prior_signals + [signal]
+        risk_event = _assess_signals(combined, is_synthetic=is_synthetic or existing_event.is_synthetic)
+        persisted_event = _persist_flagged_pass(db, combined, risk_event, is_synthetic=is_synthetic)
+        return persisted_event, True, "flagged_persisted"
+
+    # Stage in Redis/Memory TTL buffer until all expected modules report or signal flags
     settings = get_settings()
-    if user.role == "auditor" and settings.mask_plates_for_readonly:
-        event.vehicle.plate = mask_plate(event.vehicle.plate)
-        if event.vehicle_profile is not None:
-            event.vehicle_profile.plate = mask_plate(event.vehicle_profile.plate)
-    return event
+    staged_signals = staging_buffer.stage_signal(signal, ttl_seconds=settings.staging_ttl_seconds)
+    risk_event = _assess_signals(staged_signals, is_synthetic=is_synthetic)
+
+    site_row = db.get(SiteRecord, signal.site_id) or _sync_pilot_site(db)
+    expected_mods = set(_expected_modules_for_site(site_row))
+    reported_mods = {s.module for s in staged_signals}
+    pass_complete = expected_mods.issubset(reported_mods)
+
+    if _is_flagged(risk_event, staged_signals):
+        staging_buffer.pop_pass(signal.site_id, signal.pass_id)
+        persisted_event = _persist_flagged_pass(
+            db, staged_signals, risk_event, is_synthetic=is_synthetic
+        )
+        return persisted_event, True, "flagged_persisted"
+
+    if pass_complete:
+        staging_buffer.pop_pass(signal.site_id, signal.pass_id)
+        _increment_site_counter(
+            db,
+            site_id=signal.site_id,
+            timestamp=risk_event.timestamp,
+            flagged=False,
+            risk_level=risk_event.risk_level,
+        )
+        db.commit()
+        return risk_event, False, "completed_unflagged"
+
+    return risk_event, False, "staged"
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
-    init_db()
-    with SessionLocal() as db:
-        seed_initial_pilot_data(db)
-    yield
+def flush_expired_passes(
+    db: Session,
+    staging_buffer: PassStagingBuffer,
+    *,
+    now_ts: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """Finalize staged passes whose TTL expired, recording missing_modules."""
+    expired = staging_buffer.collect_expired(now_ts=now_ts)
+    results: List[Dict[str, Any]] = []
+    for site_id, pass_id, signals in expired:
+        risk_event = _assess_signals(signals, is_synthetic=False)
+        flagged = _is_flagged(risk_event, signals)
+        if flagged:
+            persisted_event = _persist_flagged_pass(db, signals, risk_event, is_synthetic=False)
+            results.append(
+                {
+                    "site_id": site_id,
+                    "pass_id": pass_id,
+                    "persisted": True,
+                    "missing_modules": persisted_event.missing_modules,
+                    "risk_level": persisted_event.risk_level,
+                    "event_id": str(persisted_event.event_id),
+                }
+            )
+        else:
+            _increment_site_counter(
+                db,
+                site_id=site_id,
+                timestamp=risk_event.timestamp,
+                flagged=False,
+                risk_level=risk_event.risk_level,
+            )
+            db.commit()
+            results.append(
+                {
+                    "site_id": site_id,
+                    "pass_id": pass_id,
+                    "persisted": False,
+                    "missing_modules": risk_event.missing_modules,
+                    "risk_level": risk_event.risk_level,
+                    "event_id": None,
+                }
+            )
+    return results
+
+
+def seed_initial_pilot_data(db: Session, staging_buffer: PassStagingBuffer) -> int:
+    """Seed flagged synthetic passes only when KRSIP_SEED_DEMO=true."""
+    if db.query(RiskEventRecord).count() > 0:
+        return 0
+    _sync_pilot_site(db)
+    samples = generate_synthetic_passes(count=12, seed=20261205)
+    persisted_count = 0
+    for sample in samples:
+        preview = _assess_signals(sample.signals, is_synthetic=True)
+        if not _is_flagged(preview, sample.signals):
+            continue
+        _persist_flagged_pass(db, sample.signals, preview, is_synthetic=True)
+        persisted_count += 1
+    return persisted_count
+
+
+def _run_maintenance_cycle(
+    db: Session,
+    staging_buffer: PassStagingBuffer,
+    object_storage: ObjectStorage,
+    *,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Scheduled maintenance cycle: finalize expired staged passes & purge expired evidence."""
+    cutoff = now or datetime.now(timezone.utc)
+    if cutoff.tzinfo is None:
+        cutoff = cutoff.replace(tzinfo=timezone.utc)
+    flushed = flush_expired_passes(db, staging_buffer, now_ts=cutoff.timestamp())
+    has_expired_evidence = (
+        db.query(EvidenceRecord)
+        .filter(EvidenceRecord.expires_at <= cutoff)
+        .first()
+        is not None
+    )
+    purged = (
+        purge_expired_evidence(db, object_storage, now=cutoff)
+        if has_expired_evidence
+        else {"purged_count": 0}
+    )
+    return {"flushed_count": len(flushed), "purged_count": purged["purged_count"]}
 
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    object_storage: ObjectStorage = create_object_storage(settings)
+    staging_buffer: PassStagingBuffer = create_staging_buffer(settings)
+    anpr_service = ANPRService(records_provider=records_provider)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        # Fail fast if separate plate encryption / HMAC keys are missing or invalid
+        startup_settings = get_settings()
+        db_mod.init_db(db_mod.engine)
+        session_factory = SessionLocal if SessionLocal is not db_mod.SessionLocal else db_mod.SessionLocal
+        with session_factory() as db:
+            _sync_pilot_site(db)
+            if startup_settings.seed_demo:
+                seed_initial_pilot_data(db, staging_buffer)
+
+        stop_event = asyncio.Event()
+
+        async def _maintenance_loop() -> None:
+            interval = max(1, int(startup_settings.maintenance_interval_seconds))
+            while not stop_event.is_set():
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=interval)
+                except asyncio.TimeoutError:
+                    try:
+                        with session_factory() as maint_db:
+                            _run_maintenance_cycle(maint_db, staging_buffer, object_storage)
+                    except Exception:
+                        logger.exception("Scheduled maintenance cycle failed.")
+
+        maint_task: Optional[asyncio.Task[None]] = None
+        if startup_settings.maintenance_interval_seconds > 0:
+            maint_task = asyncio.create_task(_maintenance_loop())
+        try:
+            yield
+        finally:
+            stop_event.set()
+            if maint_task is not None:
+                maint_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await maint_task
+
     app = FastAPI(
         title="KRSIP - Kolkata Road Safety Intelligence Platform",
-        version="0.1.0",
-        description="Phase 0 & Phase 1 heavy-vehicle pre-screening and officer review API.",
+        version="0.2.0",
+        description="Milestone 1 heavy-vehicle pre-screening and officer review API.",
         lifespan=lifespan,
     )
+    app.state.object_storage = object_storage
+    app.state.staging_buffer = staging_buffer
 
     app.add_middleware(
         CORSMiddleware,
@@ -313,15 +731,32 @@ def create_app() -> FastAPI:
         return response
 
     @app.get("/health")
-    def health() -> Dict[str, Any]:
+    def health(db: Session = Depends(get_db)) -> Response:
         site_cfg = load_pilot_site_config()
-        return {
-            "status": "ok",
+        db_ok = False
+        try:
+            db.execute(text("SELECT 1"))
+            db_ok = True
+        except Exception:
+            db_ok = False
+
+        storage_ok = object_storage.health_check()
+        staging_ok = staging_buffer.health_check()
+        all_ok = db_ok and storage_ok and staging_ok
+
+        body = {
+            "status": "ok" if all_ok else "degraded",
             "service": "krsip-api",
             "phase": site_cfg.site.active_phase,
             "site_id": site_cfg.site.site_id,
             "requires_human_review_locked": True,
+            "checks": {
+                "database": "ok" if db_ok else "error",
+                "object_storage": "ok" if storage_ok else "error",
+                "staging_buffer": "ok" if staging_ok else "error",
+            },
         }
+        return JSONResponse(status_code=200 if all_ok else 503, content=body)
 
     @app.post("/api/v1/auth/login", response_model=LoginResponse)
     def login(body: LoginRequest, db: Session = Depends(get_db)) -> LoginResponse:
@@ -358,19 +793,27 @@ def create_app() -> FastAPI:
     @app.post("/api/v1/signals", response_model=SignalIngestResponse, status_code=status.HTTP_201_CREATED)
     def ingest_signal(
         signal: ModuleSignal,
-        _sensor_key: str = Depends(verify_sensor_ingest_key),
+        sensor_key: str = Depends(verify_sensor_ingest_key),
         db: Session = Depends(get_db),
     ) -> SignalIngestResponse:
+        site_row = db.get(SiteRecord, signal.site_id)
+        stored_hashes: List[str] = []
+        if site_row is not None:
+            stored_hashes = json.loads(site_row.sensor_key_hashes_json or "[]")
+        assert_site_sensor_authorized(signal.site_id, sensor_key, stored_hashes)
+
         try:
-            risk_event = _persist_and_assess_signal(db, signal)
+            risk_event, persisted, pass_status = _ingest_signal_for_pass(
+                db, signal, staging_buffer
+            )
         except UnsupportedModuleError as exc:
-            raise HTTPException(
-                status_code=422,
-                detail=str(exc),
-            ) from exc
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
         return SignalIngestResponse(
             signal_id=str(signal.signal_id),
             pass_id=signal.pass_id,
+            persisted=persisted,
+            pass_status=pass_status,
             risk_event=risk_event,
         )
 
@@ -404,7 +847,7 @@ def create_app() -> FastAPI:
             target_type="risk_event_list",
             details={"count": len(rows), "status_filter": status_filter, "risk_level": risk_level},
         )
-        return [_apply_role_privacy(RiskEvent.model_validate_json(r.payload_json), user) for r in rows]
+        return [_hydrate_event_for_user(r, db, user) for r in rows]
 
     @app.get("/api/v1/alerts/{event_id}", response_model=AlertDetailResponse)
     def get_alert_detail(
@@ -442,7 +885,7 @@ def create_app() -> FastAPI:
             target_type="risk_event",
             target_id=event_id,
         )
-        alert = _apply_role_privacy(RiskEvent.model_validate_json(row.payload_json), user)
+        alert = _hydrate_event_for_user(row, db, user)
         return AlertDetailResponse(alert=alert, actions=actions)
 
     @app.post("/api/v1/alerts/{event_id}/action", response_model=ActionSubmitResponse)
@@ -458,11 +901,11 @@ def create_app() -> FastAPI:
         if row is None:
             raise HTTPException(status_code=404, detail="Alert not found.")
 
-        alert = RiskEvent.model_validate_json(row.payload_json)
+        alert = _hydrate_event_for_user(row, db, user)
         if body.decision in ("confirmed", "dismissed"):
             alert.status = body.decision
             row.status = body.decision
-            row.payload_json = alert.model_dump_json()
+            row.payload_json = _sanitized_payload_json(alert)
 
         action = OfficerAction(
             event_id=uuid.UUID(event_id),
@@ -518,24 +961,37 @@ def create_app() -> FastAPI:
         _user: AuthenticatedUser = Depends(get_current_user),
         db: Session = Depends(get_db),
     ) -> List[Dict[str, Any]]:
-        site_cfg = load_pilot_site_config()
-        events = db.query(RiskEventRecord).filter(RiskEventRecord.site_id == site_cfg.site.site_id).all()
-        return [
-            {
-                "site_id": site_cfg.site.site_id,
-                "name": site_cfg.site.name,
-                "corridor": site_cfg.site.corridor,
-                "latitude": site_cfg.site.latitude,
-                "longitude": site_cfg.site.longitude,
-                "protected_segment": site_cfg.site.protected_segment,
-                "active_phase": site_cfg.site.active_phase,
-                "sensors": site_cfg.sensors.model_dump(),
-                "total_passes": len(events),
-                "high_risk_count": sum(1 for e in events if e.risk_level == "high"),
-                "medium_risk_count": sum(1 for e in events if e.risk_level == "medium"),
-                "pending_count": sum(1 for e in events if e.status == "pending"),
-            }
-        ]
+        sites = db.query(SiteRecord).all()
+        if not sites:
+            sites = [_sync_pilot_site(db)]
+        out: List[Dict[str, Any]] = []
+        for s in sites:
+            events = db.query(RiskEventRecord).filter(RiskEventRecord.site_id == s.site_id).all()
+            counters = (
+                db.query(SitePassCounterRecord)
+                .filter(SitePassCounterRecord.site_id == s.site_id)
+                .all()
+            )
+            out.append(
+                {
+                    "site_id": s.site_id,
+                    "name": s.name,
+                    "corridor": s.corridor,
+                    "latitude": s.latitude,
+                    "longitude": s.longitude,
+                    "protected_segment": s.protected_segment,
+                    "active_phase": s.active_phase,
+                    "sensors": json.loads(s.sensor_inventory_json or "{}"),
+                    "road_context": json.loads(s.road_context_json or "{}"),
+                    "total_passes": sum(c.total_screened for c in counters),
+                    "unflagged_passes": sum(c.unflagged_count for c in counters),
+                    "flagged_passes": len(events),
+                    "high_risk_count": sum(1 for e in events if e.risk_level == "high"),
+                    "medium_risk_count": sum(1 for e in events if e.risk_level == "medium"),
+                    "pending_count": sum(1 for e in events if e.status == "pending"),
+                }
+            )
+        return out
 
     @app.get("/api/v1/eval/summary")
     def get_eval_summary(
@@ -585,6 +1041,26 @@ def create_app() -> FastAPI:
             for r in rows
         ]
 
+    @app.post("/api/v1/admin/purge-expired")
+    def trigger_evidence_purge(
+        user: AuthenticatedUser = Depends(require_roles("admin")),
+        db: Session = Depends(get_db),
+    ) -> Dict[str, Any]:
+        return purge_expired_evidence(
+            db,
+            object_storage,
+            actor_id=user.user_id,
+            actor_role=user.role,
+        )
+
+    @app.post("/api/v1/admin/flush-staged")
+    def trigger_flush_staged(
+        _user: AuthenticatedUser = Depends(require_roles("admin")),
+        db: Session = Depends(get_db),
+    ) -> Dict[str, Any]:
+        flushed = flush_expired_passes(db, staging_buffer)
+        return {"flushed_count": len(flushed), "passes": flushed}
+
     @app.post("/api/v1/demo/simulate-pass", response_model=RiskEvent)
     def simulate_pilot_pass(
         scenario_index: Optional[int] = Query(default=None, ge=0, le=59),
@@ -596,8 +1072,15 @@ def create_app() -> FastAPI:
         if settings.env.lower() == "production":
             raise HTTPException(status_code=403, detail="Simulation disabled in production.")
         samples = generate_synthetic_passes(count=60, seed=20261205)
-        idx = scenario_index if scenario_index is not None else (db.query(RiskEventRecord).count() % len(samples))
-        chosen = samples[idx]
+        flagged_samples = [
+            s for s in samples if _is_flagged(_assess_signals(s.signals, is_synthetic=True), s.signals)
+        ] or samples
+        idx = (
+            scenario_index % len(flagged_samples)
+            if scenario_index is not None
+            else (db.query(RiskEventRecord).count() % len(flagged_samples))
+        )
+        chosen = flagged_samples[idx]
         unique_pass_id = f"{chosen.pass_id}-LIVE-{uuid.uuid4().hex[:6].upper()}"
         latest_event: Optional[RiskEvent] = None
         for sig in chosen.signals:
@@ -606,9 +1089,12 @@ def create_app() -> FastAPI:
                     "signal_id": uuid.uuid4(),
                     "pass_id": unique_pass_id,
                     "timestamp": datetime.now(timezone.utc),
+                    "captured_at": datetime.now(timezone.utc),
                 }
             )
-            latest_event = _persist_and_assess_signal(db, sig_copy)
+            latest_event, _persisted, _status = _ingest_signal_for_pass(
+                db, sig_copy, staging_buffer, is_synthetic=True
+            )
         _record_audit(
             db,
             actor_id=user.user_id,
@@ -655,6 +1141,7 @@ def create_app() -> FastAPI:
         load_sig: Optional[ModuleSignal] = None
         thermal_sig: Optional[ModuleSignal] = None
         risk_event: Optional[RiskEvent] = None
+        persisted = False
 
         if body.measured_gvw_kg is not None:
             load_sig = LoadVerificationService(site_cfg.thresholds.load).evaluate_load(
@@ -680,11 +1167,54 @@ def create_app() -> FastAPI:
             )
 
         if body.submit_pass:
-            risk_event = _persist_and_assess_signal(db, anpr_sig)
-            if load_sig is not None:
-                risk_event = _persist_and_assess_signal(db, load_sig)
-            if thermal_sig is not None:
-                risk_event = _persist_and_assess_signal(db, thermal_sig)
+            batch = [s for s in (anpr_sig, load_sig, thermal_sig) if s is not None]
+            for sig in batch:
+                risk_event, persisted, _ = _ingest_signal_for_pass(db, sig, staging_buffer)
+
+            # Flagged-only evidence storage in MinIO/ObjectStorage
+            if persisted and risk_event is not None:
+                object_key = f"{site_cfg.site.site_id}/{pass_id}/anpr_crop_{uuid.uuid4().hex[:8]}.jpg"
+                stored = object_storage.put_bytes(
+                    object_key=object_key,
+                    data=img_bytes,
+                    content_type="image/jpeg",
+                )
+                expires_at = datetime.now(timezone.utc) + timedelta(
+                    days=site_cfg.retention.media_ttl_days
+                )
+                ev_id = uuid.uuid4()
+                db.add(
+                    EvidenceRecord(
+                        evidence_id=str(ev_id),
+                        event_id=str(risk_event.event_id),
+                        signal_id=str(anpr_sig.signal_id),
+                        site_id=site_cfg.site.site_id,
+                        module="anpr",
+                        media_type="anpr_crop",
+                        bucket=stored.bucket,
+                        object_key=stored.object_key,
+                        content_type=stored.content_type,
+                        size_bytes=stored.size_bytes,
+                        sha256=stored.sha256,
+                        expires_at=expires_at,
+                    )
+                )
+                ev_model = Evidence(
+                    evidence_id=ev_id,
+                    event_id=risk_event.event_id,
+                    signal_id=anpr_sig.signal_id,
+                    site_id=site_cfg.site.site_id,
+                    module="anpr",
+                    media_type="anpr_crop",
+                    bucket=stored.bucket,
+                    object_key=stored.object_key,
+                    content_type=stored.content_type,
+                    size_bytes=stored.size_bytes,
+                    sha256=stored.sha256,
+                    expires_at=expires_at,
+                )
+                risk_event.evidence = [ev_model]
+                db.commit()
 
         _record_audit(
             db,
@@ -693,7 +1223,12 @@ def create_app() -> FastAPI:
             action="webcam_anpr_screened",
             target_type="pass",
             target_id=pass_id,
-            details={"plate": anpr_sig.plate, "finding": anpr_sig.finding, "submitted": body.submit_pass},
+            details={
+                "plate_masked": mask_plate(anpr_sig.plate or ""),
+                "finding": anpr_sig.finding,
+                "submitted": body.submit_pass,
+                "persisted": persisted,
+            },
         )
 
         return WebcamScreenResponse(
@@ -704,6 +1239,7 @@ def create_app() -> FastAPI:
             load_signal=load_sig,
             thermal_signal=thermal_sig,
             risk_event=risk_event,
+            persisted=persisted,
         )
 
     return app

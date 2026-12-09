@@ -177,13 +177,31 @@ class ModelRegistry:
         model = self.get_model(slot)
         if model is None:
             return []
-        results = model.predict(
-            frame,
-            conf=conf,
-            imgsz=imgsz,
-            device=self.device,
-            verbose=False,
-        )
+        try:
+            results = model.predict(
+                frame,
+                conf=conf,
+                imgsz=imgsz,
+                device=self.device,
+                verbose=False,
+            )
+        except NotImplementedError as exc:
+            if self.device != "cpu" and "nms" in str(exc).lower():
+                logger.warning(
+                    "CUDA kernel unavailable for torchvision::nms on device '%s' (%s); falling back to cpu.",
+                    self.device,
+                    exc,
+                )
+                self.device = "cpu"
+                results = model.predict(
+                    frame,
+                    conf=conf,
+                    imgsz=imgsz,
+                    device="cpu",
+                    verbose=False,
+                )
+            else:
+                raise
         detections: List[tuple[List[float], float, int]] = []
         if results and results[0].boxes is not None:
             boxes = results[0].boxes

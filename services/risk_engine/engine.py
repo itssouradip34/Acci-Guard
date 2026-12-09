@@ -59,6 +59,7 @@ class RiskAssessmentEngine:
         site_id: str,
         signals: List[ModuleSignal],
         vehicle_profile: Optional[VehicleProfile] = None,
+        is_synthetic: bool = False,
     ) -> RiskEvent:
         if not signals:
             raise ValueError("Cannot assess a vehicle pass with zero signals.")
@@ -149,6 +150,20 @@ class RiskAssessmentEngine:
             for s in signals
         )
 
+        applied_thresholds = {
+            "ruleset_version": self.cfg.ruleset_version,
+            "risk_engine": {
+                "weights": self._resolve_weight_map(),
+                "risk_levels": self.cfg.risk_levels.model_dump(),
+                "missing_signal_confidence_penalty": self.cfg.missing_signal_confidence_penalty,
+            },
+            "load": self.site_config.thresholds.load.model_dump(),
+            "thermal": self.site_config.thresholds.thermal.model_dump(),
+            "anpr": {
+                "min_plate_confidence": self.site_config.thresholds.anpr.min_plate_confidence,
+            },
+        }
+
         return RiskEvent(
             pass_id=pass_id,
             timestamp=latest_ts,
@@ -168,6 +183,9 @@ class RiskAssessmentEngine:
             overall_confidence=overall_confidence,
             explanation=explanations,
             recommended_action=recommended_action,
+            ruleset_version=self.cfg.ruleset_version,
+            applied_thresholds=applied_thresholds,
+            is_synthetic=is_synthetic,
             requires_human_review=True,
             status="pending",
         )

@@ -1,0 +1,119 @@
+name: KRSIP Milestone 1 CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  integration-tests:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: krsip
+          POSTGRES_USER: krsip
+          POSTGRES_PASSWORD: krsip_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+      minio:
+        image: minio/minio:latest
+        env:
+          MINIO_ROOT_USER: minioadmin
+          MINIO_ROOT_PASSWORD: minioadmin_change_me
+        ports:
+          - 9000:9000
+        options: >-
+          --health-cmd "mc ready local"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+        entrypoint: >
+          sh -c "minio server /data"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install system libs for OpenCV
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest
+
+      - name: Wait for Postgres, Redis, and MinIO
+        run: |
+          python - << 'EOF'
+          import socket, time, urllib.request
+          for host, port in [("localhost", 5432), ("localhost", 6379), ("localhost", 9000)]:
+              for _ in range(30):
+                  try:
+                      with socket.create_connection((host, port), timeout=1):
+                          break
+                  except OSError:
+                      time.sleep(1)
+              else:
+                  raise RuntimeError(f"Service {host}:{port} not reachable")
+          with urllib.request.urlopen("http://localhost:9000/minio/health/live", timeout=5) as r:
+              assert r.status == 200
+          print("Postgres, Redis, and MinIO are healthy.")
+          EOF
+
+      - name: Run Alembic Migrations Against Live Postgres
+        env:
+          KRSIP_DATABASE_URL: postgresql+psycopg://krsip:krsip_ci_password@localhost:5432/krsip
+          KRSIP_PLATE_ENCRYPTION_KEY: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+          KRSIP_PLATE_ENCRYPTION_KEY_ID: krsip-plate-enc-ci-v1
+          KRSIP_PLATE_HMAC_KEY: ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=
+          KRSIP_PLATE_HMAC_KEY_ID: krsip-plate-hmac-ci-v1
+        run: |
+          alembic upgrade head
+
+      - name: Run KRSIP Test Suite (with Live Postgres, Redis & MinIO)
+        env:
+          KRSIP_RUN_LIVE_SERVICE_TESTS: "1"
+          KRSIP_DATABASE_URL: postgresql+psycopg://krsip:krsip_ci_password@localhost:5432/krsip
+          KRSIP_PASS_STAGING: redis
+          KRSIP_REDIS_URL: redis://localhost:6379/0
+          KRSIP_OBJECT_STORAGE: minio
+          KRSIP_MINIO_ENDPOINT: localhost:9000
+          KRSIP_MINIO_ACCESS_KEY: minioadmin
+          KRSIP_MINIO_SECRET_KEY: minioadmin_change_me
+          KRSIP_MINIO_BUCKET: krsip-evidence
+          KRSIP_MINIO_SECURE: "false"
+          KRSIP_SEED_DEMO: "false"
+          KRSIP_PLATE_ENCRYPTION_KEY: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+          KRSIP_PLATE_ENCRYPTION_KEY_ID: krsip-plate-enc-ci-v1
+          KRSIP_PLATE_HMAC_KEY: ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=
+          KRSIP_PLATE_HMAC_KEY_ID: krsip-plate-hmac-ci-v1
+        run: |
+          pytest tests/ -v -rs

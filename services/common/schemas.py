@@ -4,7 +4,9 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from services.common.config import RoadContext
 
 
 def utc_now() -> datetime:
@@ -24,7 +26,55 @@ ModuleName = Literal[
 RiskLevel = Literal["low", "medium", "high"]
 AlertStatus = Literal["pending", "confirmed", "dismissed"]
 OfficerDecision = Literal["confirmed", "dismissed", "note_only"]
-OfficerRole = Literal["traffic_officer", "rto_inspector", "supervisor", "auditor"]
+OfficerRole = Literal["traffic_officer", "rto_inspector", "supervisor", "auditor", "admin"]
+MediaType = Literal["anpr_crop", "thermal_frame", "context_image"]
+
+
+class Site(BaseModel):
+    """Screening checkpoint metadata, sensor inventory, and road context."""
+
+    site_id: str = Field(..., min_length=2, max_length=64)
+    name: str
+    corridor: str
+    protected_segment: str
+    latitude: float
+    longitude: float
+    active_phase: int = 1
+    sensor_inventory: Dict[str, str] = Field(default_factory=dict)
+    road_context: RoadContext = Field(default_factory=RoadContext)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class Evidence(BaseModel):
+    """Metadata for flagged-vehicle media stored in MinIO/object storage."""
+
+    evidence_id: UUID = Field(default_factory=uuid4)
+    event_id: UUID
+    signal_id: Optional[UUID] = None
+    site_id: str
+    module: str
+    media_type: MediaType = "context_image"
+    bucket: str
+    object_key: str
+    content_type: str
+    size_bytes: int = Field(..., ge=0)
+    sha256: str
+    expires_at: datetime
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class SitePassCounter(BaseModel):
+    """Privacy-preserving aggregate pass counter (no plates, no media)."""
+
+    site_id: str
+    bucket_date: str
+    total_screened: int = 0
+    flagged_count: int = 0
+    unflagged_count: int = 0
+    low_count: int = 0
+    medium_count: int = 0
+    high_count: int = 0
+    updated_at: datetime = Field(default_factory=utc_now)
 
 
 class VehicleProfile(BaseModel):
@@ -49,6 +99,8 @@ class ModuleSignal(BaseModel):
     signal_id: UUID = Field(default_factory=uuid4)
     pass_id: str = Field(..., min_length=3, max_length=64)
     timestamp: datetime = Field(default_factory=utc_now)
+    captured_at: Optional[datetime] = None
+    received_at: Optional[datetime] = None
     site_id: str = Field(..., min_length=2, max_length=64)
     sensor_id: str = Field(..., min_length=2, max_length=64)
     module: ModuleName
@@ -60,6 +112,14 @@ class ModuleSignal(BaseModel):
     vehicle_category: Optional[str] = Field(default=None, max_length=64)
     evidence_uri: Optional[str] = None
     metadata: Dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def sync_timestamps(self) -> "ModuleSignal":
+        if self.captured_at is None:
+            self.captured_at = self.timestamp
+        else:
+            self.timestamp = self.captured_at
+        return self
 
 
 class VehicleSummary(BaseModel):
@@ -96,6 +156,10 @@ class RiskEvent(BaseModel):
     overall_confidence: float = Field(..., ge=0.0, le=1.0)
     explanation: List[str]
     recommended_action: str
+    ruleset_version: str = "phase1-rules-v1.1"
+    applied_thresholds: Dict[str, Any] = Field(default_factory=dict)
+    is_synthetic: bool = False
+    evidence: List[Evidence] = Field(default_factory=list)
     requires_human_review: Literal[True] = True
     status: AlertStatus = "pending"
 

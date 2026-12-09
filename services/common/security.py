@@ -14,6 +14,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
 from .config import get_settings
+from .crypto import verify_site_sensor_key
 from .schemas import OfficerRole
 
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -66,6 +67,12 @@ _PILOT_USERS: Dict[str, Dict[str, str]] = {
         "role": "auditor",
         "badge_number": "AUD-WB-0007",
         "password_hash": hash_password("KrsipAudit@2026", salt="krsip_dev_salt_04"),
+    },
+    "admin_01": {
+        "display_name": "KRSIP System Administrator",
+        "role": "admin",
+        "badge_number": "SYS-ADM-0001",
+        "password_hash": hash_password("KrsipAdmin@2026", salt="krsip_dev_salt_05"),
     },
 }
 
@@ -141,13 +148,24 @@ def require_roles(*allowed_roles: OfficerRole):
 def verify_sensor_ingest_key(
     x_sensor_key: Optional[str] = Header(default=None, alias="X-Sensor-Key"),
 ) -> str:
-    settings = get_settings()
-    if not x_sensor_key or not hmac.compare_digest(x_sensor_key, settings.sensor_ingest_key):
+    if not x_sensor_key:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Valid X-Sensor-Key required for sensor signal ingestion.",
         )
     return x_sensor_key
+
+
+def assert_site_sensor_authorized(
+    site_id: str,
+    raw_sensor_key: str,
+    stored_hashes: list[str],
+) -> None:
+    if not verify_site_sensor_key(site_id, raw_sensor_key, stored_hashes):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"Invalid X-Sensor-Key for site '{site_id}'.",
+        )
 
 
 def normalize_plate(plate: str) -> str:
@@ -166,8 +184,8 @@ def mask_plate(plate: str) -> str:
     if not norm or norm == "UNREADABLE":
         return "UNREADABLE"
     if len(norm) >= 8:
-        return f"{norm[:4]}-XX-****"
-    return f"{norm[:2]}**-****"
+        return f"{norm[:2]}-{norm[2:4]}-****"
+    return f"{norm[:2]}-**-****"
 
 
 def sign_audit_payload(

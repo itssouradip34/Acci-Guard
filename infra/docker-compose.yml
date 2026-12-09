@@ -9,11 +9,53 @@ services:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U krsip -d krsip"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   redis:
     image: redis:7-alpine
     ports:
       - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin_change_me}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - miniodata:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin_change_me}
+      KRSIP_MINIO_BUCKET: ${KRSIP_MINIO_BUCKET:-krsip-evidence}
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set krsip http://minio:9000 $${MINIO_ROOT_USER} $${MINIO_ROOT_PASSWORD} &&
+      mc mb --ignore-existing krsip/$${KRSIP_MINIO_BUCKET}
+      "
 
   api:
     build:
@@ -23,13 +65,27 @@ services:
       - ../.env
     environment:
       KRSIP_DATABASE_URL: postgresql+psycopg://krsip:${POSTGRES_PASSWORD:-change_me_local}@postgres:5432/krsip
-      KRSIP_EVENT_BUS: redis
+      KRSIP_PASS_STAGING: redis
       KRSIP_REDIS_URL: redis://redis:6379/0
+      KRSIP_OBJECT_STORAGE: minio
+      KRSIP_MINIO_ENDPOINT: minio:9000
+      KRSIP_MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      KRSIP_MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin_change_me}
+      KRSIP_MINIO_BUCKET: ${KRSIP_MINIO_BUCKET:-krsip-evidence}
+      KRSIP_MINIO_SECURE: "false"
+      KRSIP_SEED_DEMO: ${KRSIP_SEED_DEMO:-false}
     ports:
       - "8000:8000"
     depends_on:
-      - postgres
-      - redis
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
 
 volumes:
   pgdata:
+  miniodata:

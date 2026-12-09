@@ -1,13 +1,14 @@
 """Configuration management for KRSIP.
 
 Loads runtime environment settings and pilot-site YAML thresholds.
-No screening thresholds are hardcoded in service logic.
+Validates separate plate encryption and HMAC keys at startup.
 """
 
+import base64
 import logging
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Literal
+from typing import Any, Dict, List, Literal, Optional
 
 import yaml
 from pydantic import BaseModel, Field, model_validator
@@ -75,6 +76,7 @@ class RiskLevelCutoffs(BaseModel):
 
 
 class RiskEngineThresholds(BaseModel):
+    ruleset_version: str = "phase1-rules-v1.1"
     weights: Dict[str, float] = Field(
         default_factory=lambda: {
             "thermal": 0.30,
@@ -114,6 +116,15 @@ class RiskEngineThresholds(BaseModel):
         return self
 
 
+class RoadContext(BaseModel):
+    bridge_or_flyover_type: str = "cable_stayed_bridge_approach"
+    speed_limit_kmh: int = 40
+    lane_count: int = 3
+    approach_gradient_pct: float = 3.5
+    heavy_vehicle_restriction_hours: str = "06:00-22:00 restricted"
+    notes: Optional[str] = None
+
+
 class SiteMetadata(BaseModel):
     site_id: str = "vidyasagar-setu-approach-east"
     name: str = "Vidyasagar Setu (Second Hooghly Bridge) - Kolkata Approach"
@@ -122,12 +133,23 @@ class SiteMetadata(BaseModel):
     longitude: float = 88.3292
     protected_segment: str = "Vidyasagar Setu Main Span"
     active_phase: int = 1
+    road_context: RoadContext = Field(default_factory=RoadContext)
 
 
 class SensorInventory(BaseModel):
     anpr_camera_id: str = "CAM-VS-ANPR-01"
     thermal_camera_id: str = "CAM-VS-IR-01"
     wim_sensor_id: str = "WIM-VS-LANE1-01"
+
+    def expected_modules(self) -> List[str]:
+        modules: List[str] = []
+        if self.anpr_camera_id:
+            modules.append("anpr")
+        if self.wim_sensor_id:
+            modules.append("load")
+        if self.thermal_camera_id:
+            modules.append("thermal")
+        return modules
 
 
 class ThresholdsConfig(BaseModel):
@@ -152,6 +174,25 @@ class PilotSiteConfig(BaseModel):
     retention: RetentionConfig = Field(default_factory=RetentionConfig)
 
 
+def decode_key_bytes(raw_key: str, *, min_bytes: int = 32) -> bytes:
+    """Decode base64/urlsafe or hex key material and enforce minimum byte length."""
+    cleaned = raw_key.strip()
+    if not cleaned:
+        raise RuntimeError("Missing cryptographic key material.")
+    # Try hex first if exact hex length
+    if len(cleaned) >= min_bytes * 2 and all(c in "0123456789abcdefABCDEF" for c in cleaned):
+        raw_bytes = bytes.fromhex(cleaned)
+    else:
+        padded = cleaned + "=" * (-len(cleaned) % 4)
+        try:
+            raw_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
+        except Exception:
+            raw_bytes = cleaned.encode("utf-8")
+    if len(raw_bytes) < min_bytes:
+        raise RuntimeError(f"Cryptographic key must decode to at least {min_bytes} bytes.")
+    return raw_bytes
+
+
 class AppSettings(BaseSettings):
     """Runtime settings loaded from environment variables and .env."""
 
@@ -166,15 +207,32 @@ class AppSettings(BaseSettings):
     site_config: str = "config/pilot_site.yaml"
     database_url: str = "sqlite:///./krsip_local.db"
     event_bus: str = "memory"
+    pass_staging: str = "memory"  # memory | redis
+    staging_ttl_seconds: int = 15
+    maintenance_interval_seconds: int = 30
     redis_url: str = "redis://localhost:6379/0"
+    seed_demo: bool = False
 
-    # Security settings
+    # Object Storage (MinIO S3-compatible)
+    object_storage: str = "memory"  # memory | minio
+    minio_endpoint: str = "localhost:9000"
+    minio_access_key: str = "minioadmin"
+    minio_secret_key: str = "minioadmin_change_me"
+    minio_bucket: str = "krsip-evidence"
+    minio_secure: bool = False
+
+    # Security & Separate Cryptographic Keys (MUST be provided and distinct)
     jwt_secret: str = "dev-only-change-before-deployment-krsip-2026"
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 480
     audit_signing_key: str = "dev-only-audit-hmac-key-change-in-prod"
+    plate_encryption_key: str = ""
+    plate_encryption_key_id: str = ""
+    plate_hmac_key: str = ""
+    plate_hmac_key_id: str = ""
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     sensor_ingest_key: str = "dev-sensor-ingest-key-pilot-01"
+    site_sensor_keys: str = ""
 
     # Privacy & retention
     media_retention_days: int = 14
@@ -206,7 +264,24 @@ class AppSettings(BaseSettings):
             raise ValueError("Wildcard CORS origins are prohibited in production.")
         return origins
 
-    def validate_production_security(self) -> None:
+    def validate_startup_security(self) -> None:
+        if not self.plate_encryption_key.strip() or not self.plate_encryption_key_id.strip():
+            raise RuntimeError(
+                "Missing KRSIP_PLATE_ENCRYPTION_KEY or KRSIP_PLATE_ENCRYPTION_KEY_ID at startup."
+            )
+        if not self.plate_hmac_key.strip() or not self.plate_hmac_key_id.strip():
+            raise RuntimeError(
+                "Missing KRSIP_PLATE_HMAC_KEY or KRSIP_PLATE_HMAC_KEY_ID at startup."
+            )
+        enc_bytes = decode_key_bytes(self.plate_encryption_key, min_bytes=32)
+        hmac_bytes = decode_key_bytes(self.plate_hmac_key, min_bytes=32)
+        if enc_bytes == hmac_bytes:
+            raise RuntimeError(
+                "KRSIP_PLATE_ENCRYPTION_KEY and KRSIP_PLATE_HMAC_KEY must be distinct keys."
+            )
+        if not self.jwt_secret.strip() or not self.audit_signing_key.strip():
+            raise RuntimeError("Missing KRSIP_JWT_SECRET or KRSIP_AUDIT_SIGNING_KEY at startup.")
+
         if self.env.lower() == "production":
             if "dev-only" in self.jwt_secret or len(self.jwt_secret) < 32:
                 raise RuntimeError("Insecure KRSIP_JWT_SECRET in production environment.")
@@ -227,5 +302,5 @@ def load_pilot_site_config(path: str | Path | None = None) -> PilotSiteConfig:
 @lru_cache(maxsize=1)
 def get_settings() -> AppSettings:
     settings = AppSettings()
-    settings.validate_production_security()
+    settings.validate_startup_security()
     return settings
