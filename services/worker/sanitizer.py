@@ -10,14 +10,14 @@ Security invariants:
 """
 
 import hashlib
+import io
 import struct
 import uuid
 from dataclasses import dataclass
 from typing import Dict, Literal, Optional, Tuple
 
-import cv2
-import numpy as np
 from fastapi import HTTPException, status
+from PIL import BmpImagePlugin, JpegImagePlugin, PngImagePlugin, TiffImagePlugin, WebPImagePlugin
 
 from services.common.config import AppSettings, get_settings
 
@@ -459,6 +459,31 @@ def _read_video_header_bounds(raw_bytes: bytes, ext: str, cfg: AppSettings) -> T
     return width, height, round(duration_sec, 4)
 
 
+def _verify_image_pixels_in_memory(raw_bytes: bytes, safe_ext: str) -> None:
+    """Safely verify image bitstream via the exact Pillow plugin class (no cv2 SEH or ultralytics patch)."""
+    plugin_map = {
+        "jpg": JpegImagePlugin.JpegImageFile,
+        "png": PngImagePlugin.PngImageFile,
+        "bmp": BmpImagePlugin.BmpImageFile,
+        "webp": WebPImagePlugin.WebPImageFile,
+        "tiff": TiffImagePlugin.TiffImageFile,
+    }
+    cls = plugin_map.get(safe_ext)
+    if cls is None:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=f"Unsupported image codec '{safe_ext}'.",
+        )
+    try:
+        with cls(io.BytesIO(raw_bytes)) as img:
+            img.load()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=f"Image payload failed in-memory integrity decode: {exc}",
+        ) from exc
+
+
 def inspect_and_sanitize_upload(
     *,
     media_kind: MediaKind,
@@ -512,13 +537,7 @@ def inspect_and_sanitize_upload(
         canonical_mime, safe_ext = sniffed
         # Header-only dimension/pixel check BEFORE decoding pixels
         width, height = _read_image_header_dimensions(raw_bytes, safe_ext, cfg)
-        arr = np.frombuffer(raw_bytes, dtype=np.uint8)
-        decoded = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if decoded is None or decoded.size == 0:
-            raise HTTPException(
-                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-                detail="Image payload failed in-memory integrity decode.",
-            )
+        _verify_image_pixels_in_memory(raw_bytes, safe_ext)
     elif media_kind == "thermal_frame":
         sniffed = _sniff_image_format(raw_bytes)
         if sniffed is None or sniffed[1] == "webp":
@@ -529,13 +548,7 @@ def inspect_and_sanitize_upload(
         canonical_mime, safe_ext = sniffed
         # Header-only dimension/pixel check BEFORE decoding pixels
         width, height = _read_image_header_dimensions(raw_bytes, safe_ext, cfg)
-        arr = np.frombuffer(raw_bytes, dtype=np.uint8)
-        decoded = cv2.imdecode(arr, cv2.IMREAD_UNCHANGED)
-        if decoded is None or decoded.size == 0:
-            raise HTTPException(
-                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-                detail="Thermal frame failed in-memory integrity decode.",
-            )
+        _verify_image_pixels_in_memory(raw_bytes, safe_ext)
     elif media_kind == "video":
         sniffed = _sniff_video_format(raw_bytes)
         if sniffed is None:
