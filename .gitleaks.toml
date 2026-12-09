@@ -3,18 +3,9 @@ title = "KRSIP Gitleaks Policy"
 [extend]
 useDefault = true
 
-[[allowlists]]
-description = "Allow documented deterministic CI/pytest synthetic crypto fixture literals and demo passwords"
-paths = [
-  '''^\.env\.example$''',
-  '''^\.github/workflows/ci\.yml$''',
-  '''^tests/conftest\.py$''',
-  '''^tests/test_milestone[0-9]+_.*\.py$''',
-  '''^services/common/security\.py$''',
-  '''^docs/security-secrets-scan-report\.md$''',
-  '''^docs/professor-demo-script\.md$''',
-  '''^dashboard/src/App\.tsx$''',
-]
+[allowlist]
+description = "Allow documented deterministic CI/pytest/docs synthetic crypto fixtures (never allow real secrets)"
+regexTarget = "line"
 regexes = [
   '''MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=''',
   '''ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=''',
@@ -24,4 +15,6 @@ regexes = [
   '''abcdef0123456789abcdef0123456789''',
   '''dev-only-(change-before-deployment|audit-hmac-key)''',
   '''Krsip(Officer|Rto|Super|Audit|Admin)@2026''',
+  '''"Idempotency-Key": "idem-(pe-attack|corrupt)-01"''',
+  '''LocalEventSpool\(tmp_path / "nokey\.sqlite", encryption_key="\s+"\)''',
 ]
