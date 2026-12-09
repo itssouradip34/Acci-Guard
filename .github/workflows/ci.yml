@@ -45,7 +45,7 @@ jobs:
             -p 9000:9000 \
             -e MINIO_ROOT_USER=minioadmin \
             -e MINIO_ROOT_PASSWORD=minioadmin_change_me \
-            minio/minio:RELEASE.2024-10-13T13-34-11Z server /data
+            chainguard/minio:latest server /tmp/minio-data
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
@@ -84,6 +84,8 @@ jobs:
               except Exception:
                   time.sleep(1)
           else:
+              import subprocess
+              print(subprocess.run(["docker", "logs", "krsip-minio"], capture_output=True, text=True).stdout)
               raise RuntimeError("MinIO health check failed")
           print("Postgres, Redis, and MinIO are healthy.")
           EOF
