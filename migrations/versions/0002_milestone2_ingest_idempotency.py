@@ -1,6 +1,6 @@
 """Milestone 2 ingestion idempotency ledger with TTL expiration.
 
-Revision ID: 0002_milestone2_ingest_idempotency
+Revision ID: 0002_milestone2_ingest
 Revises: 0001_milestone1_initial
 Create Date: 2026-12-09 12:20:00
 """
@@ -10,7 +10,7 @@ from typing import Sequence, Union
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0002_milestone2_ingest_idempotency"
+revision: str = "0002_milestone2_ingest"
 down_revision: Union[str, None] = "0001_milestone1_initial"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
