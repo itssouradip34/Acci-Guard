@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from services.common.config import RoadContext
+from services.common.config import RoadContext, RoadContextType
 
 
 def utc_now() -> datetime:
@@ -157,8 +157,10 @@ class RiskEvent(BaseModel):
     risk_score: float = Field(..., ge=0.0, le=1.0)
     overall_confidence: float = Field(..., ge=0.0, le=1.0)
     explanation: List[str]
+    reason_codes: List[str] = Field(default_factory=list)
     recommended_action: str
     ruleset_version: str = "phase1-rules-v1.1"
+    road_context_type: RoadContextType = "bridge"
     applied_thresholds: Dict[str, Any] = Field(default_factory=dict)
     is_synthetic: bool = False
     evidence: List[Evidence] = Field(default_factory=list)

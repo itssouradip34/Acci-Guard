@@ -9,13 +9,12 @@ Key Milestone 1 guarantees:
 - Per-site hashed X-Sensor-Key authentication.
 """
 
-import asyncio
 import base64
 import hashlib
 import json
 import logging
 import uuid
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -33,7 +32,11 @@ from sqlalchemy.orm import Session
 from data.synthetic.generator import generate_synthetic_passes
 from services.anpr.detector import ANPRService
 from services.common import database as db_mod
-from services.common.config import get_settings, load_pilot_site_config
+from services.common.config import (
+    get_settings,
+    load_pilot_site_config,
+    load_risk_rules_catalog,
+)
 from services.common.crypto import decrypt_plate, encrypt_plate, hash_site_sensor_key
 from services.common.database import (
     AuditLogRecord,
@@ -46,9 +49,13 @@ from services.common.database import (
     SiteRecord,
     get_db,
 )
-from services.worker.pipeline import IngestionWorker
+from services.worker.queue import (
+    AnalysisQueue,
+    QueuedAnalysisJob,
+    create_analysis_queue,
+    encrypt_job_payload,
+)
 from services.worker.sanitizer import MediaKind, inspect_and_sanitize_upload, max_bytes_for_kind
-from services.worker.stubs import WorkerAnalysisJob
 from services.common.event_bus import MemoryEventBus
 from services.common.rate_limit import SiteRateLimiter, create_rate_limiter
 from services.common.records_provider import MockVehicleRecordsProvider
@@ -138,6 +145,7 @@ class WebcamScreenResponse(BaseModel):
 
 
 class UploadIngestResponse(BaseModel):
+    job_id: str
     pass_id: str
     site_id: str
     media_kind: MediaKind
@@ -147,10 +155,11 @@ class UploadIngestResponse(BaseModel):
     idempotency_key: str
     replayed: bool = False
     persisted: bool = False
-    pass_status: str
+    pass_status: str = "queued"
+    status: str = "queued"
     is_synthetic: bool = False
-    signal_ids: List[str]
-    modules: List[str]
+    signal_ids: List[str] = Field(default_factory=list)
+    modules: List[str] = Field(default_factory=list)
     risk_event: Optional[RiskEvent] = None
 
 
@@ -210,42 +219,80 @@ def _configured_site_key_hashes(site_id: str) -> List[str]:
     return [hash_site_sensor_key(site_id, settings.sensor_ingest_key)]
 
 
-def _sync_pilot_site(db: Session) -> SiteRecord:
-    site_cfg = load_pilot_site_config()
-    site_meta = site_cfg.site
-    key_hashes = _configured_site_key_hashes(site_meta.site_id)
-    sensor_inv = site_cfg.sensors.model_dump()
-    road_ctx = site_meta.road_context.model_dump()
-
-    existing = db.get(SiteRecord, site_meta.site_id)
+def _upsert_site_record(
+    db: Session,
+    *,
+    site_id: str,
+    name: str,
+    corridor: str,
+    protected_segment: str,
+    latitude: float,
+    longitude: float,
+    active_phase: int,
+    sensor_inv: Dict[str, Any],
+    road_ctx: Dict[str, Any],
+) -> SiteRecord:
+    key_hashes = _configured_site_key_hashes(site_id)
+    existing = db.get(SiteRecord, site_id)
     if existing is None:
         row = SiteRecord(
-            site_id=site_meta.site_id,
-            name=site_meta.name,
-            corridor=site_meta.corridor,
-            protected_segment=site_meta.protected_segment,
-            latitude=site_meta.latitude,
-            longitude=site_meta.longitude,
-            active_phase=site_meta.active_phase,
+            site_id=site_id,
+            name=name,
+            corridor=corridor,
+            protected_segment=protected_segment,
+            latitude=latitude,
+            longitude=longitude,
+            active_phase=active_phase,
             sensor_inventory_json=json.dumps(sensor_inv),
             road_context_json=json.dumps(road_ctx),
             sensor_key_hashes_json=json.dumps(key_hashes),
         )
         db.add(row)
-        db.commit()
         return row
-
-    existing.name = site_meta.name
-    existing.corridor = site_meta.corridor
-    existing.protected_segment = site_meta.protected_segment
-    existing.latitude = site_meta.latitude
-    existing.longitude = site_meta.longitude
-    existing.active_phase = site_meta.active_phase
+    existing.name = name
+    existing.corridor = corridor
+    existing.protected_segment = protected_segment
+    existing.latitude = latitude
+    existing.longitude = longitude
+    existing.active_phase = active_phase
     existing.sensor_inventory_json = json.dumps(sensor_inv)
     existing.road_context_json = json.dumps(road_ctx)
     existing.sensor_key_hashes_json = json.dumps(key_hashes)
-    db.commit()
     return existing
+
+
+def _sync_pilot_site(db: Session) -> SiteRecord:
+    site_cfg = load_pilot_site_config()
+    site_meta = site_cfg.site
+    primary = _upsert_site_record(
+        db,
+        site_id=site_meta.site_id,
+        name=site_meta.name,
+        corridor=site_meta.corridor,
+        protected_segment=site_meta.protected_segment,
+        latitude=site_meta.latitude,
+        longitude=site_meta.longitude,
+        active_phase=site_meta.active_phase,
+        sensor_inv=site_cfg.sensors.model_dump(),
+        road_ctx=site_meta.road_context.model_dump(),
+    )
+    catalog = load_risk_rules_catalog()
+    for s in catalog.sites:
+        if s.site_id != site_meta.site_id:
+            _upsert_site_record(
+                db,
+                site_id=s.site_id,
+                name=s.name,
+                corridor=s.corridor,
+                protected_segment=s.protected_segment,
+                latitude=s.latitude,
+                longitude=s.longitude,
+                active_phase=s.active_phase,
+                sensor_inv=s.sensors.model_dump(),
+                road_ctx=s.road_context.model_dump(),
+            )
+    db.commit()
+    return primary
 
 
 def _expected_modules_for_site(site_row: SiteRecord) -> List[str]:
@@ -419,6 +466,9 @@ def _persist_flagged_pass(
         existing_event.overall_confidence = risk_event.overall_confidence
         existing_event.recommended_action = risk_event.recommended_action
         existing_event.ruleset_version = risk_event.ruleset_version
+        existing_event.road_context_type = risk_event.road_context_type
+        existing_event.reason_codes_json = json.dumps(risk_event.reason_codes)
+        existing_event.missing_modules_json = json.dumps(risk_event.missing_modules)
         existing_event.applied_thresholds_json = applied_json
         existing_event.is_synthetic = existing_event.is_synthetic or is_synthetic
         existing_event.payload_json = _sanitized_payload_json(risk_event)
@@ -460,6 +510,9 @@ def _persist_flagged_pass(
                 status=risk_event.status,
                 recommended_action=risk_event.recommended_action,
                 ruleset_version=risk_event.ruleset_version,
+                road_context_type=risk_event.road_context_type,
+                reason_codes_json=json.dumps(risk_event.reason_codes),
+                missing_modules_json=json.dumps(risk_event.missing_modules),
                 applied_thresholds_json=applied_json,
                 is_synthetic=is_synthetic,
                 payload_json=sanitized_json,
@@ -700,12 +753,13 @@ def create_app() -> FastAPI:
     settings = get_settings()
     object_storage: ObjectStorage = create_object_storage(settings)
     staging_buffer: PassStagingBuffer = create_staging_buffer(settings)
+    analysis_queue: AnalysisQueue = create_analysis_queue(settings)
     rate_limiter: SiteRateLimiter = create_rate_limiter(settings)
     anpr_service = ANPRService(records_provider=records_provider)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        # Fail fast if separate plate encryption / HMAC keys are missing or invalid
+        # Fail fast if crypto keys, production auth guard, or production stub guard fail
         startup_settings = get_settings()
         db_mod.init_db(db_mod.engine)
         session_factory = SessionLocal if SessionLocal is not db_mod.SessionLocal else db_mod.SessionLocal
@@ -713,41 +767,17 @@ def create_app() -> FastAPI:
             _sync_pilot_site(db)
             if startup_settings.seed_demo:
                 seed_initial_pilot_data(db, staging_buffer)
-
-        stop_event = asyncio.Event()
-
-        async def _maintenance_loop() -> None:
-            interval = max(1, int(startup_settings.maintenance_interval_seconds))
-            while not stop_event.is_set():
-                try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=interval)
-                except asyncio.TimeoutError:
-                    try:
-                        with session_factory() as maint_db:
-                            _run_maintenance_cycle(maint_db, staging_buffer, object_storage)
-                    except Exception:
-                        logger.exception("Scheduled maintenance cycle failed.")
-
-        maint_task: Optional[asyncio.Task[None]] = None
-        if startup_settings.maintenance_interval_seconds > 0:
-            maint_task = asyncio.create_task(_maintenance_loop())
-        try:
-            yield
-        finally:
-            stop_event.set()
-            if maint_task is not None:
-                maint_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await maint_task
+        yield
 
     app = FastAPI(
         title="KRSIP - Kolkata Road Safety Intelligence Platform",
-        version="0.2.0",
-        description="Milestone 1 heavy-vehicle pre-screening and officer review API.",
+        version="0.3.0",
+        description="Milestone 3 heavy-vehicle pre-screening, queued worker analysis, and officer review API.",
         lifespan=lifespan,
     )
     app.state.object_storage = object_storage
     app.state.staging_buffer = staging_buffer
+    app.state.analysis_queue = analysis_queue
     app.state.rate_limiter = rate_limiter
 
     app.add_middleware(
@@ -780,7 +810,8 @@ def create_app() -> FastAPI:
 
         storage_ok = object_storage.health_check()
         staging_ok = staging_buffer.health_check()
-        all_ok = db_ok and storage_ok and staging_ok
+        queue_ok = analysis_queue.health_check()
+        all_ok = db_ok and storage_ok and staging_ok and queue_ok
 
         body = {
             "status": "ok" if all_ok else "degraded",
@@ -792,6 +823,7 @@ def create_app() -> FastAPI:
                 "database": "ok" if db_ok else "error",
                 "object_storage": "ok" if storage_ok else "error",
                 "staging_buffer": "ok" if staging_ok else "error",
+                "analysis_queue": "ok" if queue_ok else "error",
             },
         }
         return JSONResponse(status_code=200 if all_ok else 503, content=body)
@@ -1099,6 +1131,26 @@ def create_app() -> FastAPI:
         flushed = flush_expired_passes(db, staging_buffer)
         return {"flushed_count": len(flushed), "passes": flushed}
 
+    @app.get("/api/v1/admin/dlq")
+    def list_worker_dlq(
+        limit: int = Query(default=50, ge=1, le=200),
+        _user: AuthenticatedUser = Depends(require_roles("admin")),
+    ) -> List[Dict[str, Any]]:
+        jobs = analysis_queue.list_dlq(limit=limit)
+        return [
+            {
+                "job_id": j.job_id,
+                "pass_id": j.pass_id,
+                "site_id": j.site_id,
+                "sensor_id": j.sensor_id,
+                "media_kind": j.media_kind,
+                "attempt": j.attempt,
+                "last_error": j.last_error,
+                "enqueued_at": j.enqueued_at.isoformat(),
+            }
+            for j in jobs
+        ]
+
     @app.post("/api/v1/demo/simulate-pass", response_model=RiskEvent)
     def simulate_pilot_pass(
         scenario_index: Optional[int] = Query(default=None, ge=0, le=59),
@@ -1280,10 +1332,20 @@ def create_app() -> FastAPI:
             persisted=persisted,
         )
 
+    @app.get("/api/v1/ingest/jobs/{job_id}")
+    def get_ingest_job_status(
+        job_id: str,
+        _user: AuthenticatedUser = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        st = analysis_queue.get_job_status(job_id)
+        if st is None:
+            raise HTTPException(status_code=404, detail="Analysis job not found.")
+        return st
+
     @app.post(
         "/api/v1/ingest/upload",
         response_model=UploadIngestResponse,
-        status_code=status.HTTP_201_CREATED,
+        status_code=status.HTTP_202_ACCEPTED,
     )
     async def ingest_media_upload(
         file: UploadFile = File(...),
@@ -1406,85 +1468,39 @@ def create_app() -> FastAPI:
             or f"PASS-ING-{hashlib.sha256(f'{site_id}:{idem_clean}'.encode('utf-8')).hexdigest()[:10].upper()}"
         )
 
-        # Route all analysis through the Milestone 2 worker (stub analyzers only)
-        worker = IngestionWorker()
-        job = WorkerAnalysisJob(
+        # Enqueue encrypted analysis job off the request path for async worker consumption
+        site_cfg = load_pilot_site_config()
+        ttl_expires_at = now_utc + timedelta(days=site_cfg.retention.media_ttl_days)
+        job_id = str(uuid.uuid4())
+        enc_b64, nonce_b64, meta_b64, meta_nonce_b64, key_id = encrypt_job_payload(
+            job_id,
+            sanitized.raw_bytes,
+            metadata=meta_dict,
+            settings=current_settings,
+        )
+        queued_job = QueuedAnalysisJob(
+            job_id=job_id,
             pass_id=resolved_pass_id,
             site_id=site_id,
             sensor_id=sensor_id,
             media_kind=sanitized.media_kind,
+            canonical_mime=sanitized.canonical_mime,
+            safe_extension=sanitized.safe_extension,
             sha256=sanitized.sha256,
             size_bytes=sanitized.size_bytes,
             captured_at=_ensure_utc(captured_at or now_utc),
             is_synthetic=is_synthetic,
-            metadata=meta_dict,
+            idempotency_key=idem_clean,
+            encrypted_metadata_b64=meta_b64,
+            metadata_nonce_b64=meta_nonce_b64,
+            encrypted_payload_b64=enc_b64,
+            payload_nonce_b64=nonce_b64,
+            payload_key_id=key_id,
         )
-        stub_signals = worker.analyze(job)
-
-        risk_event: Optional[RiskEvent] = None
-        persisted = False
-        pass_status = "staged"
-        for sig in stub_signals:
-            risk_event, persisted, pass_status = _ingest_signal_for_pass(
-                db, sig, staging_buffer, is_synthetic=is_synthetic
-            )
-
-        site_cfg = load_pilot_site_config()
-        ttl_expires_at = now_utc + timedelta(days=site_cfg.retention.media_ttl_days)
-
-        # Store evidence media ONLY when flagged (persisted == True); never store caller filename
-        if persisted and risk_event is not None:
-            object_key = sanitized.safe_object_key(site_id, resolved_pass_id)
-            stored = object_storage.put_bytes(
-                object_key=object_key,
-                data=sanitized.raw_bytes,
-                content_type=sanitized.canonical_mime,
-            )
-            media_type_map = {
-                "image": "context_image",
-                "thermal_frame": "thermal_frame",
-                "video": "video_clip",
-                "audio": "audio_clip",
-            }
-            ev_id = uuid.uuid4()
-            ev_record = EvidenceRecord(
-                evidence_id=str(ev_id),
-                event_id=str(risk_event.event_id),
-                signal_id=str(stub_signals[0].signal_id) if stub_signals else None,
-                site_id=site_id,
-                module=stub_signals[0].module if stub_signals else "anpr",
-                media_type=media_type_map[sanitized.media_kind],
-                bucket=stored.bucket,
-                object_key=stored.object_key,
-                content_type=stored.content_type,
-                size_bytes=stored.size_bytes,
-                sha256=stored.sha256,
-                expires_at=ttl_expires_at,
-            )
-            db.add(ev_record)
-            ev_model = Evidence(
-                evidence_id=ev_id,
-                event_id=risk_event.event_id,
-                signal_id=stub_signals[0].signal_id if stub_signals else None,
-                site_id=site_id,
-                module=ev_record.module,
-                media_type=ev_record.media_type,  # type: ignore[arg-type]
-                bucket=stored.bucket,
-                object_key=stored.object_key,
-                content_type=stored.content_type,
-                size_bytes=stored.size_bytes,
-                sha256=stored.sha256,
-                expires_at=ttl_expires_at,
-            )
-            risk_event.evidence = list(risk_event.evidence) + [ev_model]
-            db.commit()
-
-        # Sanitize plate fields before caching idempotency response in DB
-        safe_event_copy: Optional[RiskEvent] = None
-        if risk_event is not None:
-            safe_event_copy = RiskEvent.model_validate_json(_sanitized_payload_json(risk_event))
+        analysis_queue.enqueue(queued_job)
 
         response_obj = UploadIngestResponse(
+            job_id=job_id,
             pass_id=resolved_pass_id,
             site_id=site_id,
             media_kind=sanitized.media_kind,
@@ -1493,12 +1509,13 @@ def create_app() -> FastAPI:
             size_bytes=sanitized.size_bytes,
             idempotency_key=idem_clean,
             replayed=False,
-            persisted=persisted,
-            pass_status=pass_status,
+            persisted=False,
+            pass_status="queued",
+            status="queued",
             is_synthetic=is_synthetic,
-            signal_ids=[str(s.signal_id) for s in stub_signals],
-            modules=[s.module for s in stub_signals],
-            risk_event=safe_event_copy,
+            signal_ids=[],
+            modules=[],
+            risk_event=None,
         )
 
         try:
@@ -1509,7 +1526,7 @@ def create_app() -> FastAPI:
                     request_sha256=request_fingerprint,
                     pass_id=resolved_pass_id,
                     media_kind=sanitized.media_kind,
-                    status_code=201,
+                    status_code=202,
                     response_json=response_obj.model_dump_json(),
                     expires_at=ttl_expires_at,
                 )
@@ -1538,14 +1555,14 @@ def create_app() -> FastAPI:
             db,
             actor_id=f"sensor:{sensor_id}",
             actor_role="sensor",
-            action="media_ingest_uploaded",
+            action="media_ingest_queued",
             target_type="pass",
             target_id=resolved_pass_id,
             details={
+                "job_id": job_id,
                 "media_kind": sanitized.media_kind,
                 "sha256": sanitized.sha256,
                 "size_bytes": sanitized.size_bytes,
-                "persisted": persisted,
                 "is_synthetic": is_synthetic,
             },
         )

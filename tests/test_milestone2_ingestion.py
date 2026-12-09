@@ -36,6 +36,7 @@ from services.device_agent.client import (
     LocalEventSpool,
     SpoolCapacityError,
 )
+from services.worker.consumer import AnalysisWorkerConsumer
 from services.worker.pipeline import IngestionWorker
 from services.worker.sources import (
     CapturedFrame,
@@ -85,6 +86,20 @@ def _bind_isolated_db(tmp_path: Path, monkeypatch, *, extra_env: dict[str, str] 
     )
     api_main.SessionLocal = db_mod.SessionLocal
     return db_file, db_mod, api_main
+
+
+def _drain_worker(app, db_mod, api_main):
+    consumer = AnalysisWorkerConsumer(
+        queue=app.state.analysis_queue,
+        session_factory=db_mod.SessionLocal,
+        staging_buffer=app.state.staging_buffer,
+        object_storage=app.state.object_storage,
+        ingest_signal_fn=lambda db_s, sig, sb, is_syn: api_main._ingest_signal_for_pass(
+            db_s, sig, sb, is_synthetic=is_syn
+        ),
+        base_retry_delay_seconds=0.0,
+    )
+    return {item["job_id"]: item for item in consumer.drain_available()}
 
 
 def _make_jpeg_bytes(width: int = 96, height: int = 64) -> bytes:
@@ -228,17 +243,19 @@ def test_ingest_upload_all_modalities_limits_malware_safe_and_idempotency(tmp_pa
                 },
                 files={"file": (fname, raw, mime)},
             )
-            assert resp.status_code == 201, f"{kind} failed: {resp.text}"
+            assert resp.status_code == 202, f"{kind} failed: {resp.text}"
             body = resp.json()
+            assert body["status"] == "queued"
             assert body["replayed"] is False
             assert body["is_synthetic"] is True
             results[kind] = body
 
-        assert results["image"]["persisted"] is True
-        assert results["thermal_frame"]["persisted"] is True
-        assert results["video"]["persisted"] is True
-        assert results["audio"]["persisted"] is False
-        assert results["audio"]["modules"] == ["acoustic"]
+        done = _drain_worker(app, db_mod, api_main)
+        assert done[results["image"]["job_id"]]["persisted"] is True
+        assert done[results["thermal_frame"]["job_id"]]["persisted"] is True
+        assert done[results["video"]["job_id"]]["persisted"] is True
+        assert done[results["audio"]["job_id"]]["persisted"] is False
+        assert done[results["audio"]["job_id"]]["modules"] == ["acoustic"]
 
         with db_mod.SessionLocal() as db:
             ev_rows = db.query(db_mod.EvidenceRecord).all()
@@ -268,10 +285,10 @@ def test_ingest_upload_all_modalities_limits_malware_safe_and_idempotency(tmp_pa
             },
             files={"file": ("ignored_different_name.jpg", jpg_bytes, "image/jpeg")},
         )
-        assert retry_resp.status_code == 201
+        assert retry_resp.status_code == 202
         assert retry_resp.json()["replayed"] is True
         assert retry_resp.json()["pass_id"] == results["image"]["pass_id"]
-        assert retry_resp.json()["signal_ids"] == results["image"]["signal_ids"]
+        assert retry_resp.json()["signal_ids"] == done[results["image"]["job_id"]]["signal_ids"]
 
         with db_mod.SessionLocal() as db:
             assert db.query(db_mod.RiskEventRecord).count() == events_before_retry
@@ -408,8 +425,10 @@ def test_unflagged_media_memory_only_and_tempfile_cleanup(tmp_path, monkeypatch)
             },
             files={"file": ("big_audio.wav", large_wav, "audio/wav")},
         )
-        assert resp.status_code == 201
-        assert resp.json()["persisted"] is False
+        assert resp.status_code == 202
+        assert list(temp_dir.iterdir()) == []
+        done = _drain_worker(app, db_mod, api_main)
+        assert done[resp.json()["job_id"]]["persisted"] is False
 
     # Zero objects written to ObjectStorage, zero Evidence rows, and zero leftover temp files
     assert len(app.state.object_storage._objects) == 0
@@ -489,6 +508,7 @@ def test_replay_tool_realtime_and_accelerated_with_site_and_synthetic_tag(tmp_pa
         assert summary_fast.failed == 0
         assert sleeps_fast == [pytest.approx(0.2), pytest.approx(0.2), pytest.approx(0.2)]
 
+        _drain_worker(app, db_mod, api_main)
         with db_mod.SessionLocal() as db:
             ev = db.query(db_mod.RiskEventRecord).all()
             assert len(ev) >= 1
@@ -596,8 +616,9 @@ def test_live_frame_source_interface_webcam_rtsp_and_extensibility(tmp_path, mon
             },
             files={"file": ("ignored.jpg", frames[0].frame_bytes, "image/jpeg")},
         )
-        assert resp.status_code == 201
-        assert resp.json()["persisted"] is True
+        assert resp.status_code == 202
+        done = _drain_worker(app, _db_mod, api_main)
+        assert done[resp.json()["job_id"]]["persisted"] is True
 
 
 def test_device_agent_offline_buffering_and_strict_in_order_upload(tmp_path, monkeypatch) -> None:
@@ -703,6 +724,7 @@ def test_device_agent_offline_buffering_and_strict_in_order_upload(tmp_path, mon
             "agent-fifo-key-4",
         ]
 
+        _drain_worker(app, db_mod, api_main)
         with db_mod.SessionLocal() as db:
             pass_ids = {r.pass_id for r in db.query(db_mod.RiskEventRecord).all()}
             assert {"PASS-OFF-01", "PASS-OFF-02", "PASS-OFF-03", "PASS-OFF-04"}.issubset(pass_ids)
@@ -881,8 +903,9 @@ def test_idempotency_cache_has_no_plaintext_plates_and_expires_with_retention(tm
             },
             files={"file": ("frame.jpg", jpg, "image/jpeg")},
         )
-        assert r1.status_code == 201
+        assert r1.status_code == 202
         assert r1.json()["replayed"] is False
+        _drain_worker(app, db_mod, api_main)
 
         with db_mod.SessionLocal() as db:
             rec = db.query(db_mod.IngestIdempotencyRecord).one()
@@ -914,7 +937,7 @@ def test_idempotency_cache_has_no_plaintext_plates_and_expires_with_retention(tm
             },
             files={"file": ("frame.jpg", jpg, "image/jpeg")},
         )
-        assert r2.status_code == 201
+        assert r2.status_code == 202
         assert r2.json()["replayed"] is False
 
 
@@ -936,15 +959,25 @@ def test_stub_model_version_tag_and_production_startup_guard(tmp_path, monkeypat
             },
             files={"file": ("frame.jpg", _make_jpeg_bytes(), "image/jpeg")},
         )
-        assert resp.status_code == 201
-        ev = resp.json()["risk_event"]
+        assert resp.status_code == 202
+        _drain_worker(app, _db_mod, api_main)
+        officer_login = client.post(
+            "/api/v1/auth/login",
+            json={"username": "officer_kol_01", "password": "KrsipOfficer@2026"},
+        )
+        assert officer_login.status_code == 200
+        officer_hdr = {"Authorization": f"Bearer {officer_login.json()['access_token']}"}
+        alerts = client.get("/api/v1/alerts", headers=officer_hdr).json()
+        ev = alerts[0]
         assert ev["signals"]
         assert all(s["model_version"] == "stub" for s in ev["signals"])
         assert all(s["metadata"]["model_version"] == "stub" for s in ev["signals"])
 
-    # Production startup guard MUST reject stub worker mode
+    # Production startup guard MUST reject stub worker mode (even with oidc_external auth)
     monkeypatch.setenv("KRSIP_ENV", "production")
     monkeypatch.setenv("KRSIP_WORKER_MODE", "stub")
+    monkeypatch.setenv("KRSIP_AUTH_MODE", "oidc_external")
+    monkeypatch.setenv("KRSIP_ALLOW_DEMO_USERS", "false")
     monkeypatch.setenv("KRSIP_JWT_SECRET", "prod-secret-minimum-32-characters-long-9999")
     monkeypatch.setenv("KRSIP_AUDIT_SIGNING_KEY", "prod-audit-minimum-32-characters-long-9999")
     get_settings.cache_clear()
@@ -994,7 +1027,7 @@ def test_per_site_upload_rate_limit_enforced_429(tmp_path, monkeypatch) -> None:
                 },
                 files={"file": ("f.jpg", jpg, "image/jpeg")},
             )
-            assert r.status_code == 201
+            assert r.status_code == 202
 
         r4 = client.post(
             "/api/v1/ingest/upload",

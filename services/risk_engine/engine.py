@@ -1,18 +1,23 @@
-"""Phase 1 Weighted-Rule Risk Assessment Engine.
+"""Milestone 3 Configurable Per-Site & Road-Context Weighted-Rule Risk Assessment Engine.
 
 Design rules enforced:
-1. Transparent weighted rules (no black-box fusion in Phase 1).
-2. Explicit weights per module (no silent 0.20 fallback).
-3. Missing expected pilot signals reduce overall_confidence; optional modules
-   do not penalise confidence when absent.
-4. Every RiskEvent includes human-readable explanation bullets with weights and confidence.
-5. requires_human_review is locked to True.
+1. Transparent weighted rules (no black-box fusion) configured via versioned YAML per site
+   and road context (straight, normal_bend, sharp_bend, bridge).
+2. Missing expected modules reduce overall_confidence explicitly, are recorded in
+   missing_modules & reason_codes, and NEVER count as score=0.0 ("normal") in fusion.
+3. Every RiskEvent records ruleset_version, road_context_type, exact applied_thresholds,
+   and structured reason_codes alongside human-readable explanation bullets.
+4. requires_human_review is locked to True.
 """
 
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
-from services.common.config import PilotSiteConfig, load_pilot_site_config
+from services.common.config import (
+    PilotSiteConfig,
+    RoadContextType,
+    load_pilot_site_config,
+)
 from services.common.schemas import (
     ModuleSignal,
     RiskEvent,
@@ -33,14 +38,80 @@ class RiskAssessmentEngine:
         self.site_config = site_config or load_pilot_site_config()
         self.cfg = self.site_config.thresholds.risk_engine
 
-    def _resolve_weight_map(self) -> Dict[str, float]:
-        weights = self.cfg.weights
+    def _resolve_weight_map(self, override_weights: Optional[Dict[str, float]] = None) -> Dict[str, float]:
+        weights = dict(self.cfg.weights)
+        if override_weights:
+            weights.update(override_weights)
         return {
             "thermal": weights.get("thermal", 0.30),
             "load": weights.get("load", 0.30),
-            "anpr": weights.get("anpr_records", 0.20),
+            "anpr": weights.get("anpr_records", weights.get("anpr", 0.20)),
             "smoke_flag": weights.get("smoke_flag", 0.10),
             "acoustic": weights.get("acoustic", 0.10),
+        }
+
+    def resolve_site_context_rules(
+        self,
+        site_id: str,
+        *,
+        road_context_override: Optional[RoadContextType] = None,
+    ) -> Dict[str, Any]:
+        """Resolve exact ruleset_version, context_type, cutoffs, weights & expected modules."""
+        site_ov = self.cfg.site_overrides.get(site_id)
+        if road_context_override is not None:
+            context_type: RoadContextType = road_context_override
+        elif site_ov is not None and site_ov.road_context is not None:
+            context_type = site_ov.road_context
+        else:
+            context_type = self.site_config.site.road_context.context_type
+
+        ctx_profile = self.cfg.road_context_profiles.get(context_type)
+
+        # Preserve explicit site override -> road_context profile -> global defaults
+        if site_ov is not None and site_ov.risk_levels is not None:
+            medium_min = site_ov.risk_levels.medium_min_score
+            high_min = site_ov.risk_levels.high_min_score
+        elif ctx_profile is not None:
+            medium_min = ctx_profile.medium_min_score
+            high_min = ctx_profile.high_min_score
+        else:
+            medium_min = self.cfg.risk_levels.medium_min_score
+            high_min = self.cfg.risk_levels.high_min_score
+
+        if site_ov is not None and site_ov.severe_single_module_score is not None:
+            severe_min = site_ov.severe_single_module_score
+        elif ctx_profile is not None:
+            severe_min = ctx_profile.severe_single_module_score
+        else:
+            severe_min = 0.80
+
+        ov_weights = dict(ctx_profile.weights) if (ctx_profile and ctx_profile.weights) else {}
+        if site_ov is not None and site_ov.weights:
+            ov_weights.update(site_ov.weights)
+        weight_map = self._resolve_weight_map(ov_weights or None)
+
+        expected_base = (
+            list(site_ov.expected_modules)
+            if (site_ov is not None and site_ov.expected_modules is not None)
+            else list(self.cfg.expected_pilot_modules)
+        )
+        optional_set = set(self.cfg.optional_modules)
+        expected_modules = [m for m in expected_base if m not in optional_set]
+
+        ruleset_version = (
+            site_ov.ruleset_version
+            if (site_ov is not None and site_ov.ruleset_version)
+            else self.cfg.ruleset_version
+        )
+
+        return {
+            "ruleset_version": ruleset_version,
+            "context_type": context_type,
+            "medium_min_score": float(medium_min),
+            "high_min_score": float(high_min),
+            "severe_single_module_score": float(severe_min),
+            "weight_map": weight_map,
+            "expected_modules": expected_modules,
         }
 
     def validate_signal_supported(self, signal: ModuleSignal) -> None:
@@ -60,22 +131,30 @@ class RiskAssessmentEngine:
         signals: List[ModuleSignal],
         vehicle_profile: Optional[VehicleProfile] = None,
         is_synthetic: bool = False,
+        road_context_type: Optional[RoadContextType] = None,
     ) -> RiskEvent:
         if not signals:
             raise ValueError("Cannot assess a vehicle pass with zero signals.")
 
-        # Keep latest signal per module for deterministic fusion
         by_module: Dict[str, ModuleSignal] = {}
         for sig in signals:
             by_module[sig.module] = sig
 
-        weight_map = self._resolve_weight_map()
+        resolved = self.resolve_site_context_rules(site_id, road_context_override=road_context_type)
+        weight_map: Dict[str, float] = resolved["weight_map"]
+        medium_min: float = resolved["medium_min_score"]
+        high_min: float = resolved["high_min_score"]
+        severe_min: float = resolved["severe_single_module_score"]
+        expected: List[str] = resolved["expected_modules"]
+        active_context: RoadContextType = resolved["context_type"]
+        ruleset_version: str = resolved["ruleset_version"]
 
         weighted_risk_sum = 0.0
         active_weight_sum = 0.0
         confidences: List[float] = []
         summaries: List[SignalSummary] = []
         explanations: List[str] = []
+        reason_codes: List[str] = [f"CONTEXT_{active_context.upper()}_RULESET"]
 
         for mod_name, sig in by_module.items():
             if mod_name not in weight_map:
@@ -102,24 +181,32 @@ class RiskAssessmentEngine:
                 f"[{mod_name.upper()}] {sig.finding} "
                 f"(score={sig.score:.2f}, confidence={sig.confidence:.2f}, weight={weight:.2f})"
             )
+            if sig.score >= high_min:
+                reason_codes.append(f"SIGNAL_{mod_name.upper()}_CRITICAL")
+            elif sig.score >= medium_min:
+                reason_codes.append(f"SIGNAL_{mod_name.upper()}_ELEVATED")
 
-        # Only expected_pilot_modules incur missing-signal penalties; optional_modules do not.
-        optional_set = set(self.cfg.optional_modules)
-        expected = [m for m in self.cfg.expected_pilot_modules if m not in optional_set]
+        # Missing expected modules are NEVER treated as score=0.0 ("normal"):
+        # active_weight_sum includes only reported modules, and confidence is explicitly penalized.
         missing_modules = [m for m in expected if m not in by_module]
 
         normalized_score = (
             min(1.0, weighted_risk_sum / active_weight_sum) if active_weight_sum > 0 else 0.0
         )
 
-        # Escalate if any single safety-critical module is in severe range (>= 0.80 with high conf)
+        # Single severe safety-critical module escalation
+        escalated = False
         for sig in by_module.values():
-            if sig.score >= 0.80 and sig.confidence >= 0.70:
-                normalized_score = max(normalized_score, 0.70)
+            if sig.score >= severe_min and sig.confidence >= 0.70:
+                if normalized_score < max(0.70, high_min):
+                    escalated = True
+                normalized_score = max(normalized_score, 0.70, high_min)
+        if escalated:
+            reason_codes.append("SEVERE_SINGLE_MODULE_ESCALATION")
 
-        # FR-3: Unreadable plates requiring manual check must reach at least medium review tier
         if "anpr" in by_module and by_module["anpr"].finding.startswith("manual_plate_check"):
-            normalized_score = max(normalized_score, self.cfg.risk_levels.medium_min_score)
+            normalized_score = max(normalized_score, medium_min)
+            reason_codes.append("MANUAL_PLATE_CHECK_MIN_MEDIUM")
 
         risk_score = round(min(1.0, max(0.0, normalized_score)), 3)
 
@@ -128,17 +215,28 @@ class RiskAssessmentEngine:
         overall_confidence = round(max(0.10, min(1.0, mean_conf - penalty)), 3)
 
         if missing_modules:
+            reason_codes.append("MISSING_MODULES_PENALTY")
+            for mm in missing_modules:
+                reason_codes.append(f"MISSING_MODULE_{mm.upper()}")
             explanations.append(
                 f"Incomplete screening: missing signal(s) from [{', '.join(missing_modules)}] "
                 f"reduced confidence by {penalty:.2f}; missing sensors are not assumed normal."
             )
 
-        risk_level = self._classify_risk_level(risk_score)
+        risk_level = self._classify_risk_level(risk_score, medium_min=medium_min, high_min=high_min)
+        if risk_level == "low" and not missing_modules:
+            reason_codes.append("ALL_SIGNALS_WITHIN_THRESHOLD")
+
+        explanations.append(
+            f"[CONTEXT:{active_context}] Applied {ruleset_version} cutoffs "
+            f"(medium>={medium_min:.2f}, high>={high_min:.2f}) -> {risk_level.upper()} ({risk_score:.3f})."
+        )
+
         recommended_action = self._build_recommendation(
             risk_level=risk_level,
             by_module=by_module,
             missing_modules=missing_modules,
-            site_name=self.site_config.site.protected_segment,
+            site_name=site_id,
         )
 
         plate, plate_conf, category = self._resolve_vehicle_identity(by_module, vehicle_profile)
@@ -152,10 +250,17 @@ class RiskAssessmentEngine:
         )
 
         applied_thresholds = {
-            "ruleset_version": self.cfg.ruleset_version,
+            "ruleset_version": ruleset_version,
+            "site_id": site_id,
+            "road_context_type": active_context,
             "risk_engine": {
-                "weights": self._resolve_weight_map(),
-                "risk_levels": self.cfg.risk_levels.model_dump(),
+                "weights": weight_map,
+                "risk_levels": {
+                    "medium_min_score": medium_min,
+                    "high_min_score": high_min,
+                },
+                "severe_single_module_score": severe_min,
+                "expected_modules": expected,
                 "missing_signal_confidence_penalty": self.cfg.missing_signal_confidence_penalty,
             },
             "load": self.site_config.thresholds.load.model_dump(),
@@ -164,6 +269,9 @@ class RiskAssessmentEngine:
                 "min_plate_confidence": self.site_config.thresholds.anpr.min_plate_confidence,
             },
         }
+
+        # Deduplicate reason codes preserving deterministic order
+        deduped_reasons = list(dict.fromkeys(reason_codes))
 
         return RiskEvent(
             pass_id=pass_id,
@@ -183,18 +291,28 @@ class RiskAssessmentEngine:
             risk_score=risk_score,
             overall_confidence=overall_confidence,
             explanation=explanations,
+            reason_codes=deduped_reasons,
             recommended_action=recommended_action,
-            ruleset_version=self.cfg.ruleset_version,
+            ruleset_version=ruleset_version,
+            road_context_type=active_context,
             applied_thresholds=applied_thresholds,
             is_synthetic=is_synthetic,
             requires_human_review=True,
             status="pending",
         )
 
-    def _classify_risk_level(self, risk_score: float) -> RiskLevel:
-        if risk_score >= self.cfg.risk_levels.high_min_score:
+    def _classify_risk_level(
+        self,
+        risk_score: float,
+        *,
+        medium_min: Optional[float] = None,
+        high_min: Optional[float] = None,
+    ) -> RiskLevel:
+        med = medium_min if medium_min is not None else self.cfg.risk_levels.medium_min_score
+        high = high_min if high_min is not None else self.cfg.risk_levels.high_min_score
+        if risk_score >= high:
             return "high"
-        if risk_score >= self.cfg.risk_levels.medium_min_score:
+        if risk_score >= med:
             return "medium"
         return "low"
 
@@ -253,4 +371,4 @@ class RiskAssessmentEngine:
                 f"LOW OBSERVED RISK (INCOMPLETE SENSORS: {', '.join(missing_modules)}): "
                 "Officer discretion advised; missing sensors not cleared."
             )
-        return f"LOW RISK: All active screening checks within thresholds for {site_name} transit."
+        return "CLEAR: Routine automated screening passed within thresholds."

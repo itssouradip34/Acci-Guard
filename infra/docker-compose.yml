@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16.16-alpine3.24
     environment:
       POSTGRES_DB: krsip
       POSTGRES_USER: krsip
@@ -16,7 +16,7 @@ services:
       retries: 10
 
   redis:
-    image: redis:7-alpine
+    image: redis:8.6.10-alpine3.23
     ports:
       - "6379:6379"
     healthcheck:
@@ -75,6 +75,60 @@ services:
       KRSIP_SEED_DEMO: ${KRSIP_SEED_DEMO:-false}
     ports:
       - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+
+  worker:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.api
+    command: ["python", "-m", "services.worker.consumer"]
+    env_file:
+      - ../.env
+    environment:
+      KRSIP_DATABASE_URL: postgresql+psycopg://krsip:${POSTGRES_PASSWORD:-change_me_local}@postgres:5432/krsip
+      KRSIP_PASS_STAGING: redis
+      KRSIP_REDIS_URL: redis://redis:6379/0
+      KRSIP_OBJECT_STORAGE: minio
+      KRSIP_MINIO_ENDPOINT: minio:9000
+      KRSIP_MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      KRSIP_MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin_change_me}
+      KRSIP_MINIO_BUCKET: ${KRSIP_MINIO_BUCKET:-krsip-evidence}
+      KRSIP_MINIO_SECURE: "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+
+  scheduler:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.api
+    command: ["python", "-m", "services.scheduler.runner"]
+    env_file:
+      - ../.env
+    environment:
+      KRSIP_DATABASE_URL: postgresql+psycopg://krsip:${POSTGRES_PASSWORD:-change_me_local}@postgres:5432/krsip
+      KRSIP_PASS_STAGING: redis
+      KRSIP_REDIS_URL: redis://redis:6379/0
+      KRSIP_OBJECT_STORAGE: minio
+      KRSIP_MINIO_ENDPOINT: minio:9000
+      KRSIP_MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      KRSIP_MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin_change_me}
+      KRSIP_MINIO_BUCKET: ${KRSIP_MINIO_BUCKET:-krsip-evidence}
+      KRSIP_MINIO_SECURE: "false"
     depends_on:
       postgres:
         condition: service_healthy

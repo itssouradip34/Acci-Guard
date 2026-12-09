@@ -12,7 +12,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:16.16-alpine3.24
         env:
           POSTGRES_DB: krsip
           POSTGRES_USER: krsip
@@ -26,7 +26,7 @@ jobs:
           --health-retries 10
 
       redis:
-        image: redis:7-alpine
+        image: redis:8.6.10-alpine3.23
         ports:
           - 6379:6379
         options: >-
@@ -45,7 +45,7 @@ jobs:
             -p 9000:9000 \
             -e MINIO_ROOT_USER=minioadmin \
             -e MINIO_ROOT_PASSWORD=minioadmin_change_me \
-            chainguard/minio:latest server /tmp/minio-data
+            chainguard/minio@sha256:5964bf1e78513b3309e8763b1f03560e65ef2c21b0e0b462271a1fe190e76dbf server /tmp/minio-data
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5

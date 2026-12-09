@@ -78,6 +78,13 @@ _PILOT_USERS: Dict[str, Dict[str, str]] = {
 
 
 def authenticate_pilot_user(username: str, password: str) -> Optional[AuthenticatedUser]:
+    settings = get_settings()
+    if (
+        settings.env.lower() == "production"
+        or settings.auth_mode != "demo_pilot"
+        or settings.allow_demo_users is False
+    ):
+        return None
     record = _PILOT_USERS.get(username.strip())
     if not record or not verify_password(password, record["password_hash"]):
         return None

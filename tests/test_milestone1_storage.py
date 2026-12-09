@@ -396,59 +396,27 @@ def test_unique_site_pass_id_timeout_flush_and_scheduled_maintenance(tmp_path, m
         assert resp.status_code == 201
         assert resp.json()["pass_status"] == "staged"
 
-        # Scheduled maintenance cycle flushes expired staged passes AND purges expired evidence
-        with db_mod.SessionLocal() as db:
-            summary = api_main._run_maintenance_cycle(
-                db,
-                app.state.staging_buffer,
-                app.state.object_storage,
-                now=datetime.now(timezone.utc) + timedelta(seconds=10),
-            )
-            assert summary["flushed_count"] == 1
-            assert summary["purged_count"] == 0
+        # Scheduled maintenance moved to dedicated MaintenanceScheduler guarded by DistributedLock
+        from services.common.locks import MemoryDistributedLock
+        from services.scheduler.runner import MaintenanceScheduler
+
+        sched = MaintenanceScheduler(
+            lock=MemoryDistributedLock(),
+            session_factory=db_mod.SessionLocal,
+            staging_buffer=app.state.staging_buffer,
+            object_storage=app.state.object_storage,
+            flush_fn=api_main.flush_expired_passes,
+        )
+        run_res = sched.run_once(now=datetime.now(timezone.utc) + timedelta(seconds=10))
+        assert run_res["flush"]["acquired"] is True
+        assert run_res["flush"]["flushed_count"] == 1
+        assert run_res["purge"]["acquired"] is True
+        assert run_res["purge"]["purged_count"] == 0
 
         admin_hdr = _auth_header(client, "admin_01", "KrsipAdmin@2026")
         admin_flush = client.post("/api/v1/admin/flush-staged", headers=admin_hdr)
         assert admin_flush.status_code == 200
         assert admin_flush.json()["flushed_count"] == 0
-
-        # Also verify scheduler runs automatically when maintenance_interval_seconds=1
-        sched_dir = tmp_path / "sched_db"
-        sched_dir.mkdir()
-        _db_s, db_mod_s, api_main_s = _bind_isolated_db(
-            sched_dir,
-            monkeypatch,
-            extra_env={
-                "KRSIP_STAGING_TTL_SECONDS": "0",
-                "KRSIP_MAINTENANCE_INTERVAL_SECONDS": "1",
-            },
-        )
-        app_sched = api_main_s.create_app()
-        with TestClient(app_sched) as sched_client:
-            sched_resp = sched_client.post(
-                "/signals",
-                headers=sensor_headers,
-                json={
-                    "pass_id": "PASS-AUTO-SCHED-01",
-                    "site_id": "vidyasagar-setu-approach-east",
-                    "sensor_id": "CAM-VS-ANPR-01",
-                    "module": "anpr",
-                    "finding": "records_clear",
-                    "score": 0.05,
-                    "confidence": 0.90,
-                },
-            )
-            assert sched_resp.status_code == 201
-            deadline = time.time() + 4.0
-            while time.time() < deadline:
-                with db_mod_s.SessionLocal() as sdb:
-                    cnt = sdb.query(db_mod_s.SitePassCounterRecord).first()
-                    if cnt is not None and cnt.unflagged_count >= 1:
-                        break
-                time.sleep(0.15)
-            with db_mod_s.SessionLocal() as sdb:
-                cnt = sdb.query(db_mod_s.SitePassCounterRecord).one()
-                assert cnt.unflagged_count >= 1
 
         # Unique (site_id, pass_id) constraint on risk_events
         with db_mod.SessionLocal() as db:
@@ -585,6 +553,7 @@ def test_health_endpoint_ok_and_degraded_503(tmp_path, monkeypatch) -> None:
             "database": "ok",
             "object_storage": "ok",
             "staging_buffer": "ok",
+            "analysis_queue": "ok",
         }
 
         monkeypatch.setattr(app.state.object_storage, "health_check", lambda: False)
@@ -820,6 +789,7 @@ def test_live_postgres_redis_minio_integration(caplog) -> None:
                 "database": "ok",
                 "object_storage": "ok",
                 "staging_buffer": "ok",
+                "analysis_queue": "ok",
             }
 
             # 1) Live Redis staging with encrypted plate & zero plaintext
@@ -916,6 +886,59 @@ def test_live_postgres_redis_minio_integration(caplog) -> None:
 
             with db_mod.SessionLocal() as db:
                 _assert_no_plate_anywhere_in_db(db, (live_plate, live_norm))
+
+            # 3) Live RedisAnalysisQueue + AnalysisWorkerConsumer + RedisDistributedLock
+            from services.common.locks import RedisDistributedLock
+            from services.scheduler.runner import MaintenanceScheduler
+            from services.worker.consumer import AnalysisWorkerConsumer
+            from services.worker.queue import RedisAnalysisQueue
+
+            assert isinstance(app.state.analysis_queue, RedisAnalysisQueue)
+            live_lock = RedisDistributedLock(settings.redis_url)
+            tok = live_lock.acquire("lock:ci-live-probe", ttl_ms=5000)
+            assert tok is not None
+            assert live_lock.acquire("lock:ci-live-probe", ttl_ms=5000) is None
+            assert live_lock.release("lock:ci-live-probe", "wrong-token") is False
+            assert live_lock.release("lock:ci-live-probe", tok) is True
+
+            live_sched = MaintenanceScheduler(
+                lock=live_lock,
+                session_factory=db_mod.SessionLocal,
+                staging_buffer=app.state.staging_buffer,
+                object_storage=app.state.object_storage,
+                flush_fn=api_main.flush_expired_passes,
+            )
+            sched_out = live_sched.run_once()
+            assert sched_out["flush"]["acquired"] is True
+            assert sched_out["purge"]["acquired"] is True
+
+            # Queue off-request-path image -> drain via worker -> stored in live MinIO & purged
+            up_resp = client.post(
+                "/api/v1/ingest/upload",
+                headers={**sensor_headers, "Idempotency-Key": "ci-live-async-01"},
+                data={
+                    "media_kind": "image",
+                    "site_id": "vidyasagar-setu-approach-east",
+                    "sensor_id": "CAM-VS-ANPR-01",
+                    "is_synthetic": "true",
+                    "metadata_json": json.dumps({"simulate_risk": "high"}),
+                },
+                files={"file": ("live.jpg", buf.tobytes(), "image/jpeg")},
+            )
+            assert up_resp.status_code == 202
+            job_id = up_resp.json()["job_id"]
+            consumer = AnalysisWorkerConsumer(
+                queue=app.state.analysis_queue,
+                session_factory=db_mod.SessionLocal,
+                staging_buffer=app.state.staging_buffer,
+                object_storage=app.state.object_storage,
+                ingest_signal_fn=lambda db_s, s, sb, is_syn: api_main._ingest_signal_for_pass(
+                    db_s, s, sb, is_synthetic=is_syn
+                ),
+            )
+            drained = consumer.drain_available()
+            assert len(drained) >= 1
+            assert app.state.analysis_queue.get_job_status(job_id)["status"] == "completed"
 
     assert live_plate not in caplog.text
     assert live_norm not in caplog.text

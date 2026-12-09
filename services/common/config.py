@@ -70,9 +70,53 @@ class ThermalVisionThresholds(BaseModel):
     patchcore_anomaly_threshold: float = 0.55
 
 
+RoadContextType = Literal["straight", "normal_bend", "sharp_bend", "bridge"]
+
+
+class RoadContextThresholdProfile(BaseModel):
+    medium_min_score: float = 0.35
+    high_min_score: float = 0.65
+    severe_single_module_score: float = 0.80
+    weights: Optional[Dict[str, float]] = None
+
+
+class SiteRuleOverride(BaseModel):
+    ruleset_version: Optional[str] = None
+    road_context: Optional[RoadContextType] = None
+    expected_modules: Optional[List[str]] = None
+    weights: Optional[Dict[str, float]] = None
+    risk_levels: Optional["RiskLevelCutoffs"] = None
+    severe_single_module_score: Optional[float] = None
+
+
 class RiskLevelCutoffs(BaseModel):
     medium_min_score: float = 0.35
     high_min_score: float = 0.65
+
+
+def _default_road_context_profiles() -> Dict[RoadContextType, RoadContextThresholdProfile]:
+    return {
+        "straight": RoadContextThresholdProfile(
+            medium_min_score=0.48,
+            high_min_score=0.78,
+            severe_single_module_score=0.85,
+        ),
+        "normal_bend": RoadContextThresholdProfile(
+            medium_min_score=0.40,
+            high_min_score=0.70,
+            severe_single_module_score=0.82,
+        ),
+        "sharp_bend": RoadContextThresholdProfile(
+            medium_min_score=0.33,
+            high_min_score=0.62,
+            severe_single_module_score=0.78,
+        ),
+        "bridge": RoadContextThresholdProfile(
+            medium_min_score=0.30,
+            high_min_score=0.58,
+            severe_single_module_score=0.75,
+        ),
+    }
 
 
 class RiskEngineThresholds(BaseModel):
@@ -94,6 +138,10 @@ class RiskEngineThresholds(BaseModel):
     )
     missing_signal_confidence_penalty: float = 0.22
     risk_levels: RiskLevelCutoffs = Field(default_factory=RiskLevelCutoffs)
+    road_context_profiles: Dict[RoadContextType, RoadContextThresholdProfile] = Field(
+        default_factory=_default_road_context_profiles
+    )
+    site_overrides: Dict[str, SiteRuleOverride] = Field(default_factory=dict)
     requires_human_review_locked: bool = True
 
     @model_validator(mode="after")
@@ -117,6 +165,7 @@ class RiskEngineThresholds(BaseModel):
 
 
 class RoadContext(BaseModel):
+    context_type: RoadContextType = "bridge"
     bridge_or_flyover_type: str = "cable_stayed_bridge_approach"
     speed_limit_kmh: int = 40
     lane_count: int = 3
@@ -167,6 +216,28 @@ class RetentionConfig(BaseModel):
     confirmed_incident_ttl_days: int = 365
 
 
+class SiteDefinition(BaseModel):
+    site_id: str
+    name: str
+    corridor: str
+    protected_segment: str
+    latitude: float
+    longitude: float
+    active_phase: int = 2
+    road_context: RoadContext = Field(default_factory=RoadContext)
+    sensors: SensorInventory = Field(default_factory=SensorInventory)
+
+
+class RiskRulesCatalog(BaseModel):
+    config_version: str = "3.0.0"
+    ruleset_version: str = "krsip-rules-v3.0"
+    road_context_profiles: Dict[RoadContextType, RoadContextThresholdProfile] = Field(
+        default_factory=_default_road_context_profiles
+    )
+    sites: List[SiteDefinition] = Field(default_factory=list)
+    site_overrides: Dict[str, SiteRuleOverride] = Field(default_factory=dict)
+
+
 class PilotSiteConfig(BaseModel):
     site: SiteMetadata = Field(default_factory=SiteMetadata)
     sensors: SensorInventory = Field(default_factory=SensorInventory)
@@ -205,6 +276,7 @@ class AppSettings(BaseSettings):
 
     env: str = "development"
     site_config: str = "config/pilot_site.yaml"
+    risk_rules_config: str = "config/risk_rules_v3.yaml"
     database_url: str = "sqlite:///./krsip_local.db"
     event_bus: str = "memory"
     pass_staging: str = "memory"  # memory | redis
@@ -280,6 +352,8 @@ class AppSettings(BaseSettings):
     ingest_rate_limit_window_seconds: int = 60
 
     worker_mode: Literal["stub", "disabled"] = "stub"
+    auth_mode: Literal["demo_pilot", "oidc_external"] = "demo_pilot"
+    allow_demo_users: Optional[bool] = None
     device_spool_key: str = ""
 
     @property
@@ -313,20 +387,47 @@ class AppSettings(BaseSettings):
                     "Stub worker analyzers are prohibited when KRSIP_ENV=production. "
                     "Configure production models or set KRSIP_WORKER_MODE=disabled."
                 )
+            if self.auth_mode == "demo_pilot" or self.allow_demo_users is True:
+                raise RuntimeError(
+                    "Demo/pilot users are prohibited when KRSIP_ENV=production. "
+                    "Set KRSIP_AUTH_MODE=oidc_external and ensure KRSIP_ALLOW_DEMO_USERS is false."
+                )
             if "dev-only" in self.jwt_secret or len(self.jwt_secret) < 32:
                 raise RuntimeError("Insecure KRSIP_JWT_SECRET in production environment.")
             if "dev-only" in self.audit_signing_key or len(self.audit_signing_key) < 32:
                 raise RuntimeError("Insecure KRSIP_AUDIT_SIGNING_KEY in production environment.")
 
 
-def load_pilot_site_config(path: str | Path | None = None) -> PilotSiteConfig:
-    """Loads pilot site thresholds from YAML, falling back to documented defaults."""
-    target = Path(path or get_settings().site_config)
+def load_risk_rules_catalog(path: str | Path | None = None) -> RiskRulesCatalog:
+    """Load versioned per-site and per-road-context risk engine rules YAML."""
+    target = Path(path or get_settings().risk_rules_config)
     if not target.exists():
-        return PilotSiteConfig()
+        return RiskRulesCatalog()
     with target.open("r", encoding="utf-8") as fh:
         raw: Dict[str, Any] = yaml.safe_load(fh) or {}
-    return PilotSiteConfig.model_validate(raw)
+    return RiskRulesCatalog.model_validate(raw)
+
+
+def load_pilot_site_config(path: str | Path | None = None) -> PilotSiteConfig:
+    """Loads pilot site thresholds from YAML and merges versioned context rules."""
+    target = Path(path or get_settings().site_config)
+    if target.exists():
+        with target.open("r", encoding="utf-8") as fh:
+            raw: Dict[str, Any] = yaml.safe_load(fh) or {}
+        cfg = PilotSiteConfig.model_validate(raw)
+    else:
+        cfg = PilotSiteConfig()
+
+    catalog = load_risk_rules_catalog()
+    if catalog.road_context_profiles:
+        merged_profiles = dict(cfg.thresholds.risk_engine.road_context_profiles)
+        merged_profiles.update(catalog.road_context_profiles)
+        cfg.thresholds.risk_engine.road_context_profiles = merged_profiles
+    if catalog.site_overrides:
+        merged_overrides = dict(catalog.site_overrides)
+        merged_overrides.update(cfg.thresholds.risk_engine.site_overrides)
+        cfg.thresholds.risk_engine.site_overrides = merged_overrides
+    return cfg
 
 
 @lru_cache(maxsize=1)

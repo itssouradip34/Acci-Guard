@@ -19,6 +19,11 @@
 * Production VAHAN / Sarathi integration requires written authorization, mTLS/API credentials, and legal approval (`TODO: confirm with West Bengal Transport Dept / Kolkata Police`).
 * Read-only / auditor roles receive masked plates (`WB-XX-****`) and SHA-256 plate hashes.
 
+### 4.1 Plate-Masking Format Decision (ADR-001)
+* **Decision:** Standardize masked registration output in `mask_plate()` (`services/common/security.py`) on `<STATE_2>-<SERIES_2>-****` (e.g., `WB-XX-2401` -> `WB-XX-****`, `WB-02-AB-1234` -> `WB-02-****`; shorter malformed inputs -> `<PREFIX_2>-**-****`; unrecognized -> `UNREADABLE`).
+* **Rejected Alternative:** Retaining 4 normalized prefix characters before a literal `-XX-` (`f"{norm[:4]}-XX-****"`), which produced duplicated `WBXX-XX-****` on synthetic demo plates and injected spurious `-XX-` segments into standard Indian RTO codes.
+* **Rationale:** Keeping only the 2-character state code and 2-character district/series prefix allows regional/corridor audit filtering while redacting unique numeric vehicle identifiers (`****`), matching Section 4 above.
+
 ## 5. Audit Logging
 * Every `POST /alerts/{event_id}/action`, login attempt, and vehicle record lookup writes a tamper-evident entry (`HMAC-SHA256` signed) to the audit log table.
 
