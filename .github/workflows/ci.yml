@@ -117,8 +117,28 @@ jobs:
           KRSIP_PLATE_ENCRYPTION_KEY_ID: krsip-plate-enc-ci-v1
           KRSIP_PLATE_HMAC_KEY: ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=
           KRSIP_PLATE_HMAC_KEY_ID: krsip-plate-hmac-ci-v1
+          KRSIP_DEVICE_SPOOL_KEY: YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODk=
         run: |
-          pytest tests/ -v -rs
+          pytest tests/ -v -rs --junitxml=pytest-report.xml
+          python - << 'EOF'
+          import os, xml.etree.ElementTree as ET
+          root = ET.parse("pytest-report.xml").getroot()
+          suite = root.find("testsuite") if root.tag == "testsuites" else root
+          tests = int(suite.attrib["tests"])
+          failures = int(suite.attrib["failures"])
+          errors = int(suite.attrib["errors"])
+          skipped = int(suite.attrib["skipped"])
+          cases = {c.attrib["name"]: c for c in suite.findall("testcase")}
+          assert "test_live_postgres_redis_minio_integration" in cases, "Live integration test missing!"
+          live_case = cases["test_live_postgres_redis_minio_integration"]
+          assert live_case.find("skipped") is None, "Live integration test was skipped!"
+          assert skipped == 0 and failures == 0 and errors == 0, f"Bad totals: tests={tests} skipped={skipped} failures={failures} errors={errors}"
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(f"### KRSIP CI Result\n- Total tests: **{tests}**\n- Failures: **{failures}** | Errors: **{errors}** | Skipped: **{skipped}**\n- `test_live_postgres_redis_minio_integration`: **EXECUTED & PASSED**\n")
+          print(f"Verified CI report: tests={tests}, passed={tests}, skipped={skipped}")
+          EOF
 
       - name: Stop MinIO container
         if: always()

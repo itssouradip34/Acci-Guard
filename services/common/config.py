@@ -257,6 +257,31 @@ class AppSettings(BaseSettings):
     # Authorised records provider
     records_provider: str = "mock"
 
+    # Milestone 2 ingestion size, dimension, duration, rate-limit & worker settings
+    ingest_max_image_bytes: int = 10 * 1024 * 1024
+    ingest_max_thermal_bytes: int = 10 * 1024 * 1024
+    ingest_max_audio_bytes: int = 20 * 1024 * 1024
+    ingest_max_video_bytes: int = 50 * 1024 * 1024
+
+    ingest_min_image_width: int = 16
+    ingest_min_image_height: int = 16
+    ingest_max_image_width: int = 8192
+    ingest_max_image_height: int = 8192
+    ingest_max_image_pixels: int = 24_000_000
+
+    ingest_min_video_width: int = 16
+    ingest_min_video_height: int = 16
+    ingest_max_video_width: int = 3840
+    ingest_max_video_height: int = 2160
+    ingest_min_video_duration_seconds: float = 0.05
+    ingest_max_video_duration_seconds: float = 120.0
+
+    ingest_rate_limit_per_site: int = 60
+    ingest_rate_limit_window_seconds: int = 60
+
+    worker_mode: Literal["stub", "disabled"] = "stub"
+    device_spool_key: str = ""
+
     @property
     def cors_origin_list(self) -> List[str]:
         origins = [o.strip() for o in self.cors_origins.split(",") if o.strip()]
@@ -283,6 +308,11 @@ class AppSettings(BaseSettings):
             raise RuntimeError("Missing KRSIP_JWT_SECRET or KRSIP_AUDIT_SIGNING_KEY at startup.")
 
         if self.env.lower() == "production":
+            if self.worker_mode == "stub":
+                raise RuntimeError(
+                    "Stub worker analyzers are prohibited when KRSIP_ENV=production. "
+                    "Configure production models or set KRSIP_WORKER_MODE=disabled."
+                )
             if "dev-only" in self.jwt_secret or len(self.jwt_secret) < 32:
                 raise RuntimeError("Insecure KRSIP_JWT_SECRET in production environment.")
             if "dev-only" in self.audit_signing_key or len(self.audit_signing_key) < 32:

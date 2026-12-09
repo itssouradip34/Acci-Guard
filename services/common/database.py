@@ -187,6 +187,30 @@ class SitePassCounterRecord(Base):
     )
 
 
+class IngestIdempotencyRecord(Base):
+    """Idempotency ledger for POST /api/v1/ingest/upload retries."""
+
+    __tablename__ = "ingest_idempotency"
+    __table_args__ = (
+        UniqueConstraint("site_id", "idempotency_key", name="uq_ingest_idempotency_site_key"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    site_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("sites.site_id"), index=True
+    )
+    idempotency_key: Mapped[str] = mapped_column(String(128))
+    request_sha256: Mapped[str] = mapped_column(String(128))
+    pass_id: Mapped[str] = mapped_column(String(64), index=True)
+    media_kind: Mapped[str] = mapped_column(String(32))
+    status_code: Mapped[int] = mapped_column(Integer, default=201)
+    response_json: Mapped[str] = mapped_column(Text)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
+
+
 def create_db_engine(database_url: str | None = None):
     url = database_url or get_settings().database_url
     connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}

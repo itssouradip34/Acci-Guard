@@ -94,6 +94,7 @@ class RiskAssessmentEngine:
                     confidence=round(sig.confidence, 3),
                     weight=round(weight, 3),
                     evidence_uri=sig.evidence_uri,
+                    model_version=sig.model_version,
                     metadata=sig.metadata,
                 )
             )

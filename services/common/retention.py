@@ -1,7 +1,7 @@
-"""Retention & purge job for expired flagged-vehicle evidence.
+"""Retention & purge job for expired flagged-vehicle evidence and idempotency records.
 
-Deletes expired evidence blobs from MinIO/object storage and removes their
-EvidenceRecord rows from PostgreSQL/SQLite while preserving tamper-evident
+Deletes expired evidence blobs from MinIO/object storage, removes expired EvidenceRecord
+and IngestIdempotencyRecord rows from PostgreSQL/SQLite, and preserves tamper-evident
 AuditLogRecord entries (audit logs are never cascade-deleted).
 """
 
@@ -12,7 +12,11 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy.orm import Session
 
-from services.common.database import AuditLogRecord, EvidenceRecord
+from services.common.database import (
+    AuditLogRecord,
+    EvidenceRecord,
+    IngestIdempotencyRecord,
+)
 from services.common.security import sign_audit_payload
 from services.common.storage import ObjectStorage
 
@@ -25,7 +29,7 @@ def purge_expired_evidence(
     actor_id: str = "system_retention",
     actor_role: str = "system",
 ) -> Dict[str, Any]:
-    """Remove expired evidence objects from object storage and database."""
+    """Remove expired evidence objects/rows and expired ingest idempotency records."""
     cutoff = now or datetime.now(timezone.utc)
     if cutoff.tzinfo is None:
         cutoff = cutoff.replace(tzinfo=timezone.utc)
@@ -45,10 +49,17 @@ def purge_expired_evidence(
         purged_keys.append(row.object_key)
         db.delete(row)
 
+    purged_idem_count = (
+        db.query(IngestIdempotencyRecord)
+        .filter(IngestIdempotencyRecord.expires_at <= cutoff)
+        .delete(synchronize_session=False)
+    )
+
     audit_time = datetime.now(timezone.utc)
     details = {
         "cutoff": cutoff.isoformat(),
         "purged_count": len(purged_ids),
+        "purged_idempotency_count": int(purged_idem_count or 0),
         "purged_evidence_ids": purged_ids,
         "purged_object_keys": purged_keys,
     }
@@ -79,6 +90,7 @@ def purge_expired_evidence(
     return {
         "cutoff": cutoff.isoformat(),
         "purged_count": len(purged_ids),
+        "purged_idempotency_count": int(purged_idem_count or 0),
         "purged_evidence_ids": purged_ids,
         "purged_object_keys": purged_keys,
     }
@@ -97,4 +109,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

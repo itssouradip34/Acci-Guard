@@ -27,7 +27,7 @@ RiskLevel = Literal["low", "medium", "high"]
 AlertStatus = Literal["pending", "confirmed", "dismissed"]
 OfficerDecision = Literal["confirmed", "dismissed", "note_only"]
 OfficerRole = Literal["traffic_officer", "rto_inspector", "supervisor", "auditor", "admin"]
-MediaType = Literal["anpr_crop", "thermal_frame", "context_image"]
+MediaType = Literal["anpr_crop", "thermal_frame", "context_image", "video_clip", "audio_clip"]
 
 
 class Site(BaseModel):
@@ -111,6 +111,7 @@ class ModuleSignal(BaseModel):
     plate_confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     vehicle_category: Optional[str] = Field(default=None, max_length=64)
     evidence_uri: Optional[str] = None
+    model_version: Optional[str] = None
     metadata: Dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -137,6 +138,7 @@ class SignalSummary(BaseModel):
     confidence: float = Field(..., ge=0.0, le=1.0)
     weight: float = Field(default=0.0, ge=0.0, le=1.0)
     evidence_uri: Optional[str] = None
+    model_version: Optional[str] = None
     metadata: Dict[str, Any] = Field(default_factory=dict)
 
 

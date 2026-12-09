@@ -11,6 +11,7 @@ Key Milestone 1 guarantees:
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import uuid
@@ -21,11 +22,12 @@ from typing import Any, Dict, List, Optional
 
 import cv2
 import numpy as np
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from data.synthetic.generator import generate_synthetic_passes
@@ -36,6 +38,7 @@ from services.common.crypto import decrypt_plate, encrypt_plate, hash_site_senso
 from services.common.database import (
     AuditLogRecord,
     EvidenceRecord,
+    IngestIdempotencyRecord,
     OfficerActionRecord,
     RiskEventRecord,
     SignalRecord,
@@ -43,7 +46,11 @@ from services.common.database import (
     SiteRecord,
     get_db,
 )
+from services.worker.pipeline import IngestionWorker
+from services.worker.sanitizer import MediaKind, inspect_and_sanitize_upload, max_bytes_for_kind
+from services.worker.stubs import WorkerAnalysisJob
 from services.common.event_bus import MemoryEventBus
+from services.common.rate_limit import SiteRateLimiter, create_rate_limiter
 from services.common.records_provider import MockVehicleRecordsProvider
 from services.common.retention import purge_expired_evidence
 from services.common.schemas import (
@@ -128,6 +135,23 @@ class WebcamScreenResponse(BaseModel):
     thermal_signal: Optional[ModuleSignal] = None
     risk_event: Optional[RiskEvent] = None
     persisted: bool = False
+
+
+class UploadIngestResponse(BaseModel):
+    pass_id: str
+    site_id: str
+    media_kind: MediaKind
+    canonical_mime: str
+    sha256: str
+    size_bytes: int
+    idempotency_key: str
+    replayed: bool = False
+    persisted: bool = False
+    pass_status: str
+    is_synthetic: bool = False
+    signal_ids: List[str]
+    modules: List[str]
+    risk_event: Optional[RiskEvent] = None
 
 
 event_bus = MemoryEventBus()
@@ -516,6 +540,7 @@ def _ingest_signal_for_pass(
             existing_event.encryption_key_id,
         )
         for r in prior_rows:
+            meta_dict = json.loads(r.metadata_json or "{}")
             prior_signals.append(
                 ModuleSignal(
                     signal_id=uuid.UUID(r.signal_id),
@@ -532,7 +557,8 @@ def _ingest_signal_for_pass(
                     plate_confidence=r.plate_confidence,
                     vehicle_category=r.vehicle_category,
                     evidence_uri=r.evidence_uri,
-                    metadata=json.loads(r.metadata_json or "{}"),
+                    model_version=meta_dict.get("model_version"),
+                    metadata=meta_dict,
                 )
             )
         combined = prior_signals + [signal]
@@ -652,18 +678,29 @@ def _run_maintenance_cycle(
         .first()
         is not None
     )
+    has_expired_idem = (
+        db.query(IngestIdempotencyRecord)
+        .filter(IngestIdempotencyRecord.expires_at <= cutoff)
+        .first()
+        is not None
+    )
     purged = (
         purge_expired_evidence(db, object_storage, now=cutoff)
-        if has_expired_evidence
-        else {"purged_count": 0}
+        if (has_expired_evidence or has_expired_idem)
+        else {"purged_count": 0, "purged_idempotency_count": 0}
     )
-    return {"flushed_count": len(flushed), "purged_count": purged["purged_count"]}
+    return {
+        "flushed_count": len(flushed),
+        "purged_count": purged["purged_count"],
+        "purged_idempotency_count": purged.get("purged_idempotency_count", 0),
+    }
 
 
 def create_app() -> FastAPI:
     settings = get_settings()
     object_storage: ObjectStorage = create_object_storage(settings)
     staging_buffer: PassStagingBuffer = create_staging_buffer(settings)
+    rate_limiter: SiteRateLimiter = create_rate_limiter(settings)
     anpr_service = ANPRService(records_provider=records_provider)
 
     @asynccontextmanager
@@ -711,6 +748,7 @@ def create_app() -> FastAPI:
     )
     app.state.object_storage = object_storage
     app.state.staging_buffer = staging_buffer
+    app.state.rate_limiter = rate_limiter
 
     app.add_middleware(
         CORSMiddleware,
@@ -1241,6 +1279,277 @@ def create_app() -> FastAPI:
             risk_event=risk_event,
             persisted=persisted,
         )
+
+    @app.post(
+        "/api/v1/ingest/upload",
+        response_model=UploadIngestResponse,
+        status_code=status.HTTP_201_CREATED,
+    )
+    async def ingest_media_upload(
+        file: UploadFile = File(...),
+        media_kind: MediaKind = Form(...),
+        site_id: str = Form(..., min_length=2, max_length=64),
+        sensor_id: str = Form(..., min_length=2, max_length=64),
+        pass_id: Optional[str] = Form(default=None),
+        is_synthetic: bool = Form(default=False),
+        captured_at: Optional[datetime] = Form(default=None),
+        metadata_json: str = Form(default="{}"),
+        idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+        sensor_key: str = Depends(verify_sensor_ingest_key),
+        db: Session = Depends(get_db),
+    ) -> UploadIngestResponse:
+        # Never trust or persist file.filename; validate site sensor auth & rate limits first.
+        try:
+            site_row = db.get(SiteRecord, site_id)
+            stored_hashes: List[str] = []
+            if site_row is not None:
+                stored_hashes = json.loads(site_row.sensor_key_hashes_json or "[]")
+            assert_site_sensor_authorized(site_id, sensor_key, stored_hashes)
+
+            current_settings = get_settings()
+            rl = rate_limiter.check_and_consume(
+                site_id,
+                limit=current_settings.ingest_rate_limit_per_site,
+                window_seconds=current_settings.ingest_rate_limit_window_seconds,
+            )
+            if not rl.allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=f"Upload rate limit exceeded for site '{site_id}'.",
+                    headers={"Retry-After": str(rl.retry_after_seconds)},
+                )
+
+            idem_clean = (idempotency_key or "").strip()
+            if len(idem_clean) < 4 or len(idem_clean) > 128:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Idempotency-Key header (4-128 characters) is required.",
+                )
+
+            try:
+                meta_dict = json.loads(metadata_json or "{}")
+                if not isinstance(meta_dict, dict):
+                    raise ValueError("metadata_json must decode to a JSON object.")
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Invalid metadata_json payload: {exc}",
+                ) from exc
+
+            # Stream into memory-only buffer capped by media_kind limit
+            limit = max_bytes_for_kind(media_kind, settings=current_settings)
+            chunks: List[bytes] = []
+            total_read = 0
+            while True:
+                chunk = await file.read(65536)
+                if not chunk:
+                    break
+                total_read += len(chunk)
+                if total_read > limit:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                        detail=f"Upload exceeds maximum allowed size for '{media_kind}' ({limit} bytes).",
+                    )
+                chunks.append(chunk)
+            raw_bytes = b"".join(chunks)
+        finally:
+            # Close and delete any Starlette SpooledTemporaryFile immediately
+            await file.close()
+
+        sanitized = inspect_and_sanitize_upload(
+            media_kind=media_kind,
+            raw_bytes=raw_bytes,
+            declared_content_type=file.content_type,
+            settings=current_settings,
+        )
+
+        request_fingerprint = hashlib.sha256(
+            json.dumps(
+                {
+                    "sha256": sanitized.sha256,
+                    "media_kind": sanitized.media_kind,
+                    "sensor_id": sensor_id,
+                    "pass_id": pass_id or "",
+                    "is_synthetic": is_synthetic,
+                    "metadata": meta_dict,
+                },
+                sort_keys=True,
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()
+
+        now_utc = datetime.now(timezone.utc)
+        existing_idem = (
+            db.query(IngestIdempotencyRecord)
+            .filter(
+                IngestIdempotencyRecord.site_id == site_id,
+                IngestIdempotencyRecord.idempotency_key == idem_clean,
+            )
+            .first()
+        )
+        if existing_idem is not None:
+            if _ensure_utc(existing_idem.expires_at) <= now_utc:
+                db.delete(existing_idem)
+                db.commit()
+            else:
+                if existing_idem.request_sha256 != request_fingerprint:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Idempotency-Key reused with different upload payload.",
+                    )
+                cached = UploadIngestResponse.model_validate_json(existing_idem.response_json)
+                cached.replayed = True
+                return cached
+
+        resolved_pass_id = (
+            pass_id
+            or f"PASS-ING-{hashlib.sha256(f'{site_id}:{idem_clean}'.encode('utf-8')).hexdigest()[:10].upper()}"
+        )
+
+        # Route all analysis through the Milestone 2 worker (stub analyzers only)
+        worker = IngestionWorker()
+        job = WorkerAnalysisJob(
+            pass_id=resolved_pass_id,
+            site_id=site_id,
+            sensor_id=sensor_id,
+            media_kind=sanitized.media_kind,
+            sha256=sanitized.sha256,
+            size_bytes=sanitized.size_bytes,
+            captured_at=_ensure_utc(captured_at or now_utc),
+            is_synthetic=is_synthetic,
+            metadata=meta_dict,
+        )
+        stub_signals = worker.analyze(job)
+
+        risk_event: Optional[RiskEvent] = None
+        persisted = False
+        pass_status = "staged"
+        for sig in stub_signals:
+            risk_event, persisted, pass_status = _ingest_signal_for_pass(
+                db, sig, staging_buffer, is_synthetic=is_synthetic
+            )
+
+        site_cfg = load_pilot_site_config()
+        ttl_expires_at = now_utc + timedelta(days=site_cfg.retention.media_ttl_days)
+
+        # Store evidence media ONLY when flagged (persisted == True); never store caller filename
+        if persisted and risk_event is not None:
+            object_key = sanitized.safe_object_key(site_id, resolved_pass_id)
+            stored = object_storage.put_bytes(
+                object_key=object_key,
+                data=sanitized.raw_bytes,
+                content_type=sanitized.canonical_mime,
+            )
+            media_type_map = {
+                "image": "context_image",
+                "thermal_frame": "thermal_frame",
+                "video": "video_clip",
+                "audio": "audio_clip",
+            }
+            ev_id = uuid.uuid4()
+            ev_record = EvidenceRecord(
+                evidence_id=str(ev_id),
+                event_id=str(risk_event.event_id),
+                signal_id=str(stub_signals[0].signal_id) if stub_signals else None,
+                site_id=site_id,
+                module=stub_signals[0].module if stub_signals else "anpr",
+                media_type=media_type_map[sanitized.media_kind],
+                bucket=stored.bucket,
+                object_key=stored.object_key,
+                content_type=stored.content_type,
+                size_bytes=stored.size_bytes,
+                sha256=stored.sha256,
+                expires_at=ttl_expires_at,
+            )
+            db.add(ev_record)
+            ev_model = Evidence(
+                evidence_id=ev_id,
+                event_id=risk_event.event_id,
+                signal_id=stub_signals[0].signal_id if stub_signals else None,
+                site_id=site_id,
+                module=ev_record.module,
+                media_type=ev_record.media_type,  # type: ignore[arg-type]
+                bucket=stored.bucket,
+                object_key=stored.object_key,
+                content_type=stored.content_type,
+                size_bytes=stored.size_bytes,
+                sha256=stored.sha256,
+                expires_at=ttl_expires_at,
+            )
+            risk_event.evidence = list(risk_event.evidence) + [ev_model]
+            db.commit()
+
+        # Sanitize plate fields before caching idempotency response in DB
+        safe_event_copy: Optional[RiskEvent] = None
+        if risk_event is not None:
+            safe_event_copy = RiskEvent.model_validate_json(_sanitized_payload_json(risk_event))
+
+        response_obj = UploadIngestResponse(
+            pass_id=resolved_pass_id,
+            site_id=site_id,
+            media_kind=sanitized.media_kind,
+            canonical_mime=sanitized.canonical_mime,
+            sha256=sanitized.sha256,
+            size_bytes=sanitized.size_bytes,
+            idempotency_key=idem_clean,
+            replayed=False,
+            persisted=persisted,
+            pass_status=pass_status,
+            is_synthetic=is_synthetic,
+            signal_ids=[str(s.signal_id) for s in stub_signals],
+            modules=[s.module for s in stub_signals],
+            risk_event=safe_event_copy,
+        )
+
+        try:
+            db.add(
+                IngestIdempotencyRecord(
+                    site_id=site_id,
+                    idempotency_key=idem_clean,
+                    request_sha256=request_fingerprint,
+                    pass_id=resolved_pass_id,
+                    media_kind=sanitized.media_kind,
+                    status_code=201,
+                    response_json=response_obj.model_dump_json(),
+                    expires_at=ttl_expires_at,
+                )
+            )
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            concurrent = (
+                db.query(IngestIdempotencyRecord)
+                .filter(
+                    IngestIdempotencyRecord.site_id == site_id,
+                    IngestIdempotencyRecord.idempotency_key == idem_clean,
+                )
+                .one()
+            )
+            if concurrent.request_sha256 != request_fingerprint:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Idempotency-Key reused with different upload payload.",
+                )
+            cached = UploadIngestResponse.model_validate_json(concurrent.response_json)
+            cached.replayed = True
+            return cached
+
+        _record_audit(
+            db,
+            actor_id=f"sensor:{sensor_id}",
+            actor_role="sensor",
+            action="media_ingest_uploaded",
+            target_type="pass",
+            target_id=resolved_pass_id,
+            details={
+                "media_kind": sanitized.media_kind,
+                "sha256": sanitized.sha256,
+                "size_bytes": sanitized.size_bytes,
+                "persisted": persisted,
+                "is_synthetic": is_synthetic,
+            },
+        )
+        return response_obj
 
     return app
 

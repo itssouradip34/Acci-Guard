@@ -15,3 +15,7 @@ os.environ.setdefault(
     "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=",
 )
 os.environ.setdefault("KRSIP_PLATE_HMAC_KEY_ID", "krsip-plate-hmac-test-v1")
+os.environ.setdefault(
+    "KRSIP_DEVICE_SPOOL_KEY",
+    "YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODk=",
+)
