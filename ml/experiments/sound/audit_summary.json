@@ -1,0 +1,10 @@
+{
+  "kwerimoto_original_rows": 1067,
+  "kwerimoto_unique_groups": 721,
+  "kwerimoto_groups_in_multiple_splits": 0,
+  "rashmi_total_files": 321,
+  "rashmi_vehicle_tokens_found": 0,
+  "removed_sha256_matches": 188,
+  "kwerimoto_cleaned_rows": 879,
+  "cleaned_manifest_path": "ml\\experiments\\sound\\data\\kwerimoto_cleaned_manifest.csv"
+}

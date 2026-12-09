@@ -1,0 +1,576 @@
+{
+  "check_1_metadata_leakage": {
+    "train_recordings": 215,
+    "test_recordings": 53,
+    "features": [
+      "orig_sr",
+      "orig_channels",
+      "duration_s",
+      "mean_rms"
+    ],
+    "test_macro_f1": 0.5519,
+    "test_accuracy": 0.566,
+    "per_class_recall": {
+      "belt_issue": 1.0,
+      "healthy": 0.2143,
+      "misfire": 0.7647,
+      "tappet_issue": 0.3333
+    },
+    "confusion_matrix": [
+      [
+        10,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        3,
+        9,
+        2
+      ],
+      [
+        1,
+        2,
+        13,
+        1
+      ],
+      [
+        1,
+        3,
+        4,
+        4
+      ]
+    ]
+  },
+  "check_2_recording_level_seed42": {
+    "seed": 42,
+    "best_epoch": 22,
+    "best_val_window_macro_f1": 0.9369,
+    "test_window_macro_f1": 0.9222,
+    "test_recording_count": 53,
+    "test_recording_macro_f1": 0.9134,
+    "test_recording_accuracy": 0.9057,
+    "test_recording_per_class": {
+      "belt_issue": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "support": 10
+      },
+      "healthy": {
+        "precision": 1.0,
+        "recall": 0.9286,
+        "f1": 0.963,
+        "support": 14
+      },
+      "misfire": {
+        "precision": 0.8333,
+        "recall": 0.8824,
+        "f1": 0.8571,
+        "support": 17
+      },
+      "tappet_issue": {
+        "precision": 0.8333,
+        "recall": 0.8333,
+        "f1": 0.8333,
+        "support": 12
+      }
+    },
+    "test_recording_confusion_matrix": [
+      [
+        10,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        13,
+        1,
+        0
+      ],
+      [
+        0,
+        0,
+        15,
+        2
+      ],
+      [
+        0,
+        0,
+        2,
+        10
+      ]
+    ]
+  },
+  "check_3_five_seed_stability": {
+    "seeds": [
+      42,
+      101,
+      202,
+      303,
+      404
+    ],
+    "per_seed": [
+      {
+        "seed": 42,
+        "best_epoch": 22,
+        "best_val_window_macro_f1": 0.9369,
+        "test_window_macro_f1": 0.9222,
+        "test_recording_count": 53,
+        "test_recording_macro_f1": 0.9134,
+        "test_recording_accuracy": 0.9057,
+        "test_recording_per_class": {
+          "belt_issue": {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "support": 10
+          },
+          "healthy": {
+            "precision": 1.0,
+            "recall": 0.9286,
+            "f1": 0.963,
+            "support": 14
+          },
+          "misfire": {
+            "precision": 0.8333,
+            "recall": 0.8824,
+            "f1": 0.8571,
+            "support": 17
+          },
+          "tappet_issue": {
+            "precision": 0.8333,
+            "recall": 0.8333,
+            "f1": 0.8333,
+            "support": 12
+          }
+        },
+        "test_recording_confusion_matrix": [
+          [
+            10,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            13,
+            1,
+            0
+          ],
+          [
+            0,
+            0,
+            15,
+            2
+          ],
+          [
+            0,
+            0,
+            2,
+            10
+          ]
+        ]
+      },
+      {
+        "seed": 101,
+        "best_epoch": 22,
+        "best_val_window_macro_f1": 0.952,
+        "test_window_macro_f1": 0.9033,
+        "test_recording_count": 52,
+        "test_recording_macro_f1": 0.9158,
+        "test_recording_accuracy": 0.9038,
+        "test_recording_per_class": {
+          "belt_issue": {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "support": 10
+          },
+          "healthy": {
+            "precision": 0.8462,
+            "recall": 0.7857,
+            "f1": 0.8148,
+            "support": 14
+          },
+          "misfire": {
+            "precision": 0.8235,
+            "recall": 0.875,
+            "f1": 0.8485,
+            "support": 16
+          },
+          "tappet_issue": {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "support": 12
+          }
+        },
+        "test_recording_confusion_matrix": [
+          [
+            10,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            11,
+            3,
+            0
+          ],
+          [
+            0,
+            2,
+            14,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            12
+          ]
+        ]
+      },
+      {
+        "seed": 202,
+        "best_epoch": 13,
+        "best_val_window_macro_f1": 0.9106,
+        "test_window_macro_f1": 0.9246,
+        "test_recording_count": 53,
+        "test_recording_macro_f1": 0.9322,
+        "test_recording_accuracy": 0.9245,
+        "test_recording_per_class": {
+          "belt_issue": {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "support": 10
+          },
+          "healthy": {
+            "precision": 1.0,
+            "recall": 0.7857,
+            "f1": 0.88,
+            "support": 14
+          },
+          "misfire": {
+            "precision": 0.8421,
+            "recall": 0.9412,
+            "f1": 0.8889,
+            "support": 17
+          },
+          "tappet_issue": {
+            "precision": 0.9231,
+            "recall": 1.0,
+            "f1": 0.96,
+            "support": 12
+          }
+        },
+        "test_recording_confusion_matrix": [
+          [
+            10,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            11,
+            3,
+            0
+          ],
+          [
+            0,
+            0,
+            16,
+            1
+          ],
+          [
+            0,
+            0,
+            0,
+            12
+          ]
+        ]
+      },
+      {
+        "seed": 303,
+        "best_epoch": 9,
+        "best_val_window_macro_f1": 0.9354,
+        "test_window_macro_f1": 0.9254,
+        "test_recording_count": 52,
+        "test_recording_macro_f1": 0.9129,
+        "test_recording_accuracy": 0.9038,
+        "test_recording_per_class": {
+          "belt_issue": {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "support": 10
+          },
+          "healthy": {
+            "precision": 1.0,
+            "recall": 0.7857,
+            "f1": 0.88,
+            "support": 14
+          },
+          "misfire": {
+            "precision": 0.8235,
+            "recall": 0.875,
+            "f1": 0.8485,
+            "support": 16
+          },
+          "tappet_issue": {
+            "precision": 0.8571,
+            "recall": 1.0,
+            "f1": 0.9231,
+            "support": 12
+          }
+        },
+        "test_recording_confusion_matrix": [
+          [
+            10,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            11,
+            3,
+            0
+          ],
+          [
+            0,
+            0,
+            14,
+            2
+          ],
+          [
+            0,
+            0,
+            0,
+            12
+          ]
+        ]
+      },
+      {
+        "seed": 404,
+        "best_epoch": 26,
+        "best_val_window_macro_f1": 0.9253,
+        "test_window_macro_f1": 0.9391,
+        "test_recording_count": 53,
+        "test_recording_macro_f1": 0.9514,
+        "test_recording_accuracy": 0.9434,
+        "test_recording_per_class": {
+          "belt_issue": {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "support": 10
+          },
+          "healthy": {
+            "precision": 0.8667,
+            "recall": 0.9286,
+            "f1": 0.8966,
+            "support": 14
+          },
+          "misfire": {
+            "precision": 0.9375,
+            "recall": 0.8824,
+            "f1": 0.9091,
+            "support": 17
+          },
+          "tappet_issue": {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "support": 12
+          }
+        },
+        "test_recording_confusion_matrix": [
+          [
+            10,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            13,
+            1,
+            0
+          ],
+          [
+            0,
+            2,
+            15,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            12
+          ]
+        ]
+      }
+    ],
+    "window_macro_f1_mean": 0.9229,
+    "window_macro_f1_std": 0.0128,
+    "recording_macro_f1_mean": 0.9251,
+    "recording_macro_f1_std": 0.0167
+  },
+  "check_4_rashmi_duplicates_and_numbering": {
+    "total_files": 321,
+    "unique_sha256": 313,
+    "duplicate_sha256_groups": 8,
+    "within_class_duplicate_groups": [
+      [
+        [
+          "belt_issue",
+          "belt_issue_053.wav"
+        ],
+        [
+          "belt_issue",
+          "belt_issue_054.wav"
+        ]
+      ],
+      [
+        [
+          "healthy",
+          "healthy_002.wav"
+        ],
+        [
+          "healthy",
+          "healthy_009.wav"
+        ]
+      ],
+      [
+        [
+          "healthy",
+          "healthy_063.wav"
+        ],
+        [
+          "healthy",
+          "healthy_064.wav"
+        ]
+      ],
+      [
+        [
+          "misfire",
+          "misfire_008.wav"
+        ],
+        [
+          "misfire",
+          "misfire_009.wav"
+        ]
+      ],
+      [
+        [
+          "misfire",
+          "misfire_054.wav"
+        ],
+        [
+          "misfire",
+          "misfire_055.wav"
+        ]
+      ],
+      [
+        [
+          "tappet_issue",
+          "tappet_issue_059.wav"
+        ],
+        [
+          "tappet_issue",
+          "tappet_issue_061.wav"
+        ]
+      ],
+      [
+        [
+          "tappet_issue",
+          "tappet_issue_060.wav"
+        ],
+        [
+          "tappet_issue",
+          "tappet_issue_062.wav"
+        ]
+      ]
+    ],
+    "cross_class_duplicate_groups": [
+      [
+        [
+          "healthy",
+          "healthy_062.wav"
+        ],
+        [
+          "misfire",
+          "misfire_001.wav"
+        ]
+      ]
+    ],
+    "numbering_audit": {
+      "belt_issue": {
+        "count": 59,
+        "min_index": 1,
+        "max_index": 59,
+        "missing_indices": []
+      },
+      "healthy": {
+        "count": 83,
+        "min_index": 1,
+        "max_index": 83,
+        "missing_indices": []
+      },
+      "misfire": {
+        "count": 111,
+        "min_index": 1,
+        "max_index": 112,
+        "missing_indices": [
+          66
+        ]
+      },
+      "tappet_issue": {
+        "count": 68,
+        "min_index": 1,
+        "max_index": 69,
+        "missing_indices": [
+          22
+        ]
+      }
+    }
+  },
+  "check_5_kwerimoto_revix_healthy_eval": {
+    "total_revix_healthy_in_manifest": 271,
+    "evaluated_clips_ge_1s": 269,
+    "skipped_clips_under_1s": 2,
+    "evaluated_1s_windows": 2272,
+    "clip_level_counts": {
+      "belt_issue": 40,
+      "healthy": 137,
+      "misfire": 79,
+      "tappet_issue": 13
+    },
+    "clip_level_fractions": {
+      "belt_issue": 0.1487,
+      "healthy": 0.5093,
+      "misfire": 0.2937,
+      "tappet_issue": 0.0483
+    },
+    "window_level_counts": {
+      "belt_issue": 364,
+      "healthy": 1050,
+      "misfire": 753,
+      "tappet_issue": 105
+    },
+    "window_level_fractions": {
+      "belt_issue": 0.1602,
+      "healthy": 0.4621,
+      "misfire": 0.3314,
+      "tappet_issue": 0.0462
+    }
+  }
+}

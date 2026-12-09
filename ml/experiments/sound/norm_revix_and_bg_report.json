@@ -1,0 +1,151 @@
+{
+  "item_1_norm_rashmi_on_kwerimoto_revix_healthy": {
+    "seed42_rashmi_stress_info": {
+      "best_epoch": 14,
+      "test_window_macro_f1": 0.918,
+      "test_recording_macro_f1": 0.9199
+    },
+    "kwerimoto_revix_eval": {
+      "evaluated_clips_ge_1s": 269,
+      "skipped_under_1s": 2,
+      "evaluated_1s_windows": 2272,
+      "clip_level_counts": {
+        "belt_issue": 101,
+        "healthy": 83,
+        "misfire": 83,
+        "tappet_issue": 2
+      },
+      "clip_level_fractions": {
+        "belt_issue": 0.3755,
+        "healthy": 0.3086,
+        "misfire": 0.3086,
+        "tappet_issue": 0.0074
+      },
+      "window_level_counts": {
+        "belt_issue": 847,
+        "healthy": 688,
+        "misfire": 721,
+        "tappet_issue": 16
+      },
+      "window_level_fractions": {
+        "belt_issue": 0.3728,
+        "healthy": 0.3028,
+        "misfire": 0.3173,
+        "tappet_issue": 0.007
+      }
+    }
+  },
+  "item_2_background_only_20pct_stress_split": {
+    "total_bg_windows": 337,
+    "total_recordings": 319,
+    "total_stress_groups": 64,
+    "raw_background": {
+      "loudness_norm": false,
+      "per_seed": [
+        {
+          "seed": 42,
+          "best_epoch": 35,
+          "test_recordings": 54,
+          "test_windows": 56,
+          "test_window_macro_f1": 0.5755,
+          "test_recording_macro_f1": 0.6121,
+          "test_recording_accuracy": 0.5741
+        },
+        {
+          "seed": 101,
+          "best_epoch": 35,
+          "test_recordings": 55,
+          "test_windows": 57,
+          "test_window_macro_f1": 0.7574,
+          "test_recording_macro_f1": 0.7942,
+          "test_recording_accuracy": 0.8
+        },
+        {
+          "seed": 202,
+          "best_epoch": 17,
+          "test_recordings": 54,
+          "test_windows": 56,
+          "test_window_macro_f1": 0.6053,
+          "test_recording_macro_f1": 0.5878,
+          "test_recording_accuracy": 0.6481
+        },
+        {
+          "seed": 303,
+          "best_epoch": 33,
+          "test_recordings": 53,
+          "test_windows": 56,
+          "test_window_macro_f1": 0.7841,
+          "test_recording_macro_f1": 0.7877,
+          "test_recording_accuracy": 0.7925
+        },
+        {
+          "seed": 404,
+          "best_epoch": 28,
+          "test_recordings": 54,
+          "test_windows": 56,
+          "test_window_macro_f1": 0.6809,
+          "test_recording_macro_f1": 0.704,
+          "test_recording_accuracy": 0.7037
+        }
+      ],
+      "recording_macro_f1_mean": 0.6972,
+      "recording_macro_f1_std": 0.096,
+      "window_macro_f1_mean": 0.6806,
+      "window_macro_f1_std": 0.0913
+    },
+    "rms_normalized_background": {
+      "loudness_norm": true,
+      "per_seed": [
+        {
+          "seed": 42,
+          "best_epoch": 35,
+          "test_recordings": 54,
+          "test_windows": 56,
+          "test_window_macro_f1": 0.764,
+          "test_recording_macro_f1": 0.8027,
+          "test_recording_accuracy": 0.7963
+        },
+        {
+          "seed": 101,
+          "best_epoch": 31,
+          "test_recordings": 55,
+          "test_windows": 57,
+          "test_window_macro_f1": 0.7132,
+          "test_recording_macro_f1": 0.7442,
+          "test_recording_accuracy": 0.7455
+        },
+        {
+          "seed": 202,
+          "best_epoch": 33,
+          "test_recordings": 54,
+          "test_windows": 56,
+          "test_window_macro_f1": 0.7566,
+          "test_recording_macro_f1": 0.7483,
+          "test_recording_accuracy": 0.7593
+        },
+        {
+          "seed": 303,
+          "best_epoch": 28,
+          "test_recordings": 53,
+          "test_windows": 56,
+          "test_window_macro_f1": 0.8009,
+          "test_recording_macro_f1": 0.8062,
+          "test_recording_accuracy": 0.8113
+        },
+        {
+          "seed": 404,
+          "best_epoch": 29,
+          "test_recordings": 54,
+          "test_windows": 56,
+          "test_window_macro_f1": 0.7524,
+          "test_recording_macro_f1": 0.7464,
+          "test_recording_accuracy": 0.7593
+        }
+      ],
+      "recording_macro_f1_mean": 0.7696,
+      "recording_macro_f1_std": 0.0319,
+      "window_macro_f1_mean": 0.7574,
+      "window_macro_f1_std": 0.0313
+    }
+  }
+}

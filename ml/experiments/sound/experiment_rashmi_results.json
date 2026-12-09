@@ -1,0 +1,103 @@
+{
+  "dataset": "RashmiKarunarathne/MyDataSet (1s non-overlapping windows, 16kHz mono)",
+  "note": "Standalone experiment pipeline check; NOT Step 7 and NOT field accuracy.",
+  "classes": [
+    "belt_issue",
+    "healthy",
+    "misfire",
+    "tappet_issue"
+  ],
+  "splits": {
+    "train": {
+      "windows": 1334,
+      "groups": 215,
+      "class_counts": {
+        "belt_issue": 210,
+        "healthy": 332,
+        "misfire": 488,
+        "tappet_issue": 304
+      }
+    },
+    "val": {
+      "windows": 335,
+      "groups": 53,
+      "class_counts": {
+        "belt_issue": 52,
+        "healthy": 83,
+        "misfire": 124,
+        "tappet_issue": 76
+      }
+    },
+    "test": {
+      "windows": 336,
+      "groups": 53,
+      "class_counts": {
+        "belt_issue": 52,
+        "healthy": 84,
+        "misfire": 123,
+        "tappet_issue": 77
+      }
+    }
+  },
+  "class_weights": {
+    "belt_issue": 1.5881,
+    "healthy": 1.0045,
+    "misfire": 0.6834,
+    "tappet_issue": 1.097
+  },
+  "best_val_epoch": 33,
+  "best_val_macro_f1": 0.9305,
+  "test_macro_f1": 0.9103,
+  "per_class_metrics": {
+    "belt_issue": {
+      "precision": 0.9622641509433962,
+      "recall": 0.9807692307692307,
+      "f1-score": 0.9714285714285714,
+      "support": 52.0
+    },
+    "healthy": {
+      "precision": 0.9861111111111112,
+      "recall": 0.8452380952380952,
+      "f1-score": 0.9102564102564102,
+      "support": 84.0
+    },
+    "misfire": {
+      "precision": 0.8444444444444444,
+      "recall": 0.926829268292683,
+      "f1-score": 0.8837209302325582,
+      "support": 123.0
+    },
+    "tappet_issue": {
+      "precision": 0.881578947368421,
+      "recall": 0.8701298701298701,
+      "f1-score": 0.8758169934640523,
+      "support": 77.0
+    }
+  },
+  "confusion_matrix": [
+    [
+      51,
+      1,
+      0,
+      0
+    ],
+    [
+      0,
+      71,
+      13,
+      0
+    ],
+    [
+      0,
+      0,
+      114,
+      9
+    ],
+    [
+      2,
+      0,
+      8,
+      67
+    ]
+  ]
+}

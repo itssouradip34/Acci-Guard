@@ -1,0 +1,166 @@
+{
+  "item_1_dedup_summary": {
+    "dropped_files": [
+      "healthy_062.wav",
+      "misfire_001.wav"
+    ],
+    "remaining_recordings": 319,
+    "remaining_1s_windows": 1993,
+    "dedup_groups": 312,
+    "base_blocks_of_5": 66,
+    "merged_stress_groups": 64
+  },
+  "item_2_stress_split_cnn_plain": {
+    "per_seed": [
+      {
+        "seed": 42,
+        "best_epoch": 33,
+        "test_recordings": 55,
+        "test_stress_groups": 10,
+        "test_window_macro_f1": 0.8952,
+        "test_recording_macro_f1": 0.9079,
+        "test_recording_accuracy": 0.8909
+      },
+      {
+        "seed": 101,
+        "best_epoch": 19,
+        "test_recordings": 55,
+        "test_stress_groups": 10,
+        "test_window_macro_f1": 0.9233,
+        "test_recording_macro_f1": 0.9352,
+        "test_recording_accuracy": 0.9273
+      },
+      {
+        "seed": 202,
+        "best_epoch": 29,
+        "test_recordings": 55,
+        "test_stress_groups": 10,
+        "test_window_macro_f1": 0.9313,
+        "test_recording_macro_f1": 0.9352,
+        "test_recording_accuracy": 0.9273
+      },
+      {
+        "seed": 303,
+        "best_epoch": 25,
+        "test_recordings": 55,
+        "test_stress_groups": 10,
+        "test_window_macro_f1": 0.9467,
+        "test_recording_macro_f1": 0.9641,
+        "test_recording_accuracy": 0.9636
+      },
+      {
+        "seed": 404,
+        "best_epoch": 30,
+        "test_recordings": 55,
+        "test_stress_groups": 10,
+        "test_window_macro_f1": 0.9095,
+        "test_recording_macro_f1": 0.9079,
+        "test_recording_accuracy": 0.8909
+      }
+    ],
+    "recording_macro_f1_mean": 0.9301,
+    "recording_macro_f1_std": 0.0234,
+    "window_macro_f1_mean": 0.9212,
+    "window_macro_f1_std": 0.0198
+  },
+  "item_3_loudness_norm_and_gain": {
+    "metadata_only_stress_split_raw": {
+      "loudness_norm": false,
+      "train_recordings": 211,
+      "test_recordings": 55,
+      "test_macro_f1": 0.5068,
+      "test_accuracy": 0.5091,
+      "per_class_recall": {
+        "belt_issue": 1.0,
+        "healthy": 0.3333,
+        "misfire": 0.5,
+        "tappet_issue": 0.3
+      }
+    },
+    "metadata_only_stress_split_post_norm": {
+      "loudness_norm": true,
+      "train_recordings": 211,
+      "test_recordings": 55,
+      "test_macro_f1": 0.3822,
+      "test_accuracy": 0.4364,
+      "per_class_recall": {
+        "belt_issue": 0.9,
+        "healthy": 0.2,
+        "misfire": 0.55,
+        "tappet_issue": 0.1
+      }
+    },
+    "cnn_stress_split_norm_gain": {
+      "per_seed": [
+        {
+          "seed": 42,
+          "best_epoch": 20,
+          "test_recordings": 55,
+          "test_stress_groups": 10,
+          "test_window_macro_f1": 0.9305,
+          "test_recording_macro_f1": 0.9501,
+          "test_recording_accuracy": 0.9455
+        },
+        {
+          "seed": 101,
+          "best_epoch": 35,
+          "test_recordings": 55,
+          "test_stress_groups": 10,
+          "test_window_macro_f1": 0.9194,
+          "test_recording_macro_f1": 0.9364,
+          "test_recording_accuracy": 0.9273
+        },
+        {
+          "seed": 202,
+          "best_epoch": 35,
+          "test_recordings": 55,
+          "test_stress_groups": 10,
+          "test_window_macro_f1": 0.9325,
+          "test_recording_macro_f1": 0.9501,
+          "test_recording_accuracy": 0.9455
+        },
+        {
+          "seed": 303,
+          "best_epoch": 22,
+          "test_recordings": 55,
+          "test_stress_groups": 10,
+          "test_window_macro_f1": 0.9494,
+          "test_recording_macro_f1": 0.9491,
+          "test_recording_accuracy": 0.9455
+        },
+        {
+          "seed": 404,
+          "best_epoch": 17,
+          "test_recordings": 55,
+          "test_stress_groups": 10,
+          "test_window_macro_f1": 0.8799,
+          "test_recording_macro_f1": 0.8952,
+          "test_recording_accuracy": 0.8727
+        }
+      ],
+      "recording_macro_f1_mean": 0.9362,
+      "recording_macro_f1_std": 0.0236,
+      "window_macro_f1_mean": 0.9223,
+      "window_macro_f1_std": 0.026
+    }
+  },
+  "item_4_kwerimoto_revix_healthy_metadata": {
+    "total_rows": 271,
+    "source_dataset_counts": {
+      "revix": 271
+    },
+    "vehicle_tag_counts": {
+      "": 271
+    },
+    "synthetic_counts": {
+      "False": 271
+    },
+    "split_counts": {
+      "train": 190,
+      "test": 41,
+      "validation": 40
+    },
+    "unique_groups": 263,
+    "unique_source_recordings": 270
+  }
+}
